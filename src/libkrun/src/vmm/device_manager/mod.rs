@@ -11,6 +11,12 @@ pub mod irq;
 /// Legacy Device Manager.
 pub mod legacy;
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+pub(crate) mod pmem;
 /// Device Shared Memory Region Manager.
 pub mod shm;
 

@@ -34,6 +34,16 @@ use std::thread;
 use std::time::Duration;
 
 use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
+#[cfg(all(
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+use crate::vmm::device_manager::pmem::Window;
+#[cfg(all(
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+use std::sync::atomic::AtomicBool;
 
 #[cfg(feature = "amd-sev")]
 use super::tee::amdsnp::{AmdSnp, Error as SnpError};
@@ -120,6 +130,11 @@ pub enum Error {
     MSRSConfiguration(arch::x86_64::msr::Error),
     /// The number of configured slots is bigger than the maximum reported by KVM.
     NotEnoughMemorySlots,
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    InvalidPmem,
     #[cfg(target_arch = "aarch64")]
     /// Error configuring the general purpose aarch64 registers.
     REGSConfiguration(arch::aarch64::regs::Error),
@@ -286,6 +301,11 @@ impl Display for Error {
                 f,
                 "Failed to set vm APIC bus clock rate (in nanoseconds): {e}"
             ),
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            InvalidPmem => write!(f, "invalid read-only pmem range or guest address width"),
             NotEnoughMemorySlots => write!(
                 f,
                 "The number of configured slots is bigger than the maximum reported by KVM"
@@ -482,6 +502,12 @@ impl KvmContext {
 /// A wrapper around creating and using a VM.
 pub struct Vm {
     fd: Arc<VmFd>,
+    // Drop after the VM fd, including when a later slot or device fails.
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    pub(crate) pmem: Arc<PmemSlots>,
     next_mem_slot: u32,
 
     // X86 specific fields.
@@ -517,6 +543,11 @@ impl Vm {
 
         Ok(Vm {
             fd: Arc::new(vm_fd),
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            pmem: Arc::default(),
             next_mem_slot: 0,
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             supported_cpuid,
@@ -619,18 +650,83 @@ impl Vm {
         &self.supported_msrs
     }
 
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    pub fn prepare_pmem(&mut self, kvm: &Kvm, windows: Arc<[Window]>) -> Result<()> {
+        if windows.is_empty() {
+            return Ok(());
+        }
+        if !kvm.check_extension(ReadonlyMem) {
+            return Err(Error::KvmCap(ReadonlyMem));
+        }
+        if kvm.check_extension_int(NrMemslots) <= 0 {
+            return Err(Error::KvmCap(NrMemslots));
+        }
+        let bits = self
+            .supported_cpuid
+            .as_slice()
+            .iter()
+            .find(|leaf| leaf.function == 0x8000_0008)
+            .map(|leaf| leaf.eax & 0xff)
+            .filter(|bits| (32..=52).contains(bits))
+            .ok_or(Error::InvalidPmem)?;
+        if self.next_mem_slot != 0
+            || !self.pmem.windows.is_empty()
+            || windows.iter().any(|w| w.range.end > 1u64 << bits)
+        {
+            return Err(Error::InvalidPmem);
+        }
+        self.pmem = Arc::new(PmemSlots {
+            windows,
+            write_fault: AtomicBool::new(false),
+        });
+        Ok(())
+    }
+
     /// Initializes the guest memory.
     pub fn memory_init(
         &mut self,
         guest_mem: &GuestMemoryMmap,
         kvm_max_memslots: usize,
     ) -> Result<()> {
-        if guest_mem.num_regions() > kvm_max_memslots {
+        let total = guest_mem.num_regions();
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(any(feature = "tee", feature = "aws-nitro"))
+        ))]
+        let total = total
+            .checked_add(self.pmem.windows.len())
+            .ok_or(Error::NotEnoughMemorySlots)?;
+        if total > kvm_max_memslots || total > u32::MAX as usize {
             return Err(Error::NotEnoughMemorySlots);
         }
 
         for region in guest_mem.iter() {
             self.memory_region_set(guest_mem, region)?;
+        }
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            not(any(feature = "tee", feature = "aws-nitro"))
+        ))]
+        for region in self.pmem.windows.iter() {
+            let slot = kvm_userspace_memory_region {
+                slot: self.next_mem_slot,
+                guest_phys_addr: region.range.start,
+                memory_size: region.mapping.len(),
+                userspace_addr: region.mapping.host_addr(),
+                flags: kvm_bindings::KVM_MEM_READONLY,
+            };
+            // SAFETY: the complete plan was checked against the GPA high-water
+            // mark. Vm and its vCPUs retain the read-only mapping past fd close.
+            unsafe {
+                self.fd
+                    .set_user_memory_region(slot)
+                    .map_err(Error::SetUserMemoryRegion)?;
+            }
+            self.next_mem_slot += 1;
         }
 
         #[cfg(target_arch = "x86_64")]
@@ -951,9 +1047,52 @@ pub struct VcpuConfig {
 // Using this for easier explicit type-casting to help IDEs interpret the code.
 type VcpuCell = Cell<Option<*mut Vcpu>>;
 
+// The VM and every vCPU own this set until their KVM fds close.
+#[cfg(all(
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+#[derive(Default)]
+pub(crate) struct PmemSlots {
+    windows: Arc<[Window]>,
+    write_fault: AtomicBool,
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+impl PmemSlots {
+    pub fn failed(&self) -> bool {
+        self.write_fault.load(Ordering::SeqCst)
+    }
+
+    fn check_write(&self, addr: u64, len: usize) -> Result<()> {
+        if self.windows.is_empty() {
+            return Ok(());
+        }
+        if let Some(end) = addr.checked_add(len as u64)
+            && !self
+                .windows
+                .iter()
+                .any(|w| addr < w.range.end && end > w.range.start)
+        {
+            return Ok(());
+        }
+        self.write_fault.store(true, Ordering::SeqCst);
+        Err(Error::VcpuUnhandledKvmExit)
+    }
+}
+
 /// A wrapper around creating and using a kvm-based VCPU.
 pub struct Vcpu {
     fd: VcpuFd,
+    // The worker thread may outlive the VMM on a partially failed start.
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    pub(crate) pmem: Arc<PmemSlots>,
     id: u8,
     mmio_bus: Option<devices::Bus>,
     #[allow(dead_code)]
@@ -1106,6 +1245,11 @@ impl Vcpu {
         Ok(Vcpu {
             fd: kvm_vcpu,
             id,
+            #[cfg(all(
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            pmem: Arc::default(),
             mmio_bus: None,
             exit_evt,
             io_bus,
@@ -1571,6 +1715,11 @@ impl Vcpu {
                     Ok(VcpuEmulation::Handled)
                 }
                 VcpuExit::MmioWrite(addr, data) => {
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        not(any(feature = "tee", feature = "aws-nitro"))
+                    ))]
+                    self.pmem.check_write(addr, data.len())?;
                     if let Some(ref mmio_bus) = self.mmio_bus {
                         mmio_bus.write(0, addr, data);
                     }
@@ -2005,6 +2154,130 @@ mod tests {
             vm.memory_init(&gm, kvm_context.max_memslots()),
             Err(Error::NotEnoughMemorySlots)
         ));
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    mod pmem {
+        use super::*;
+        use crate::vmm::device_manager::pmem::{SECTION, SUBSECTION, fixture};
+        use vm_memory::Bytes;
+        const BASE: u64 = 1 << 32;
+
+        fn prepare_if_supported(vm: &mut Vm, kvm: &Kvm, windows: Arc<[Window]>) -> bool {
+            let result = vm.prepare_pmem(kvm, windows);
+            if !kvm.check_extension(ReadonlyMem) {
+                assert!(matches!(result, Err(Error::KvmCap(ReadonlyMem))));
+                assert_eq!(vm.next_mem_slot, 0);
+                assert!(vm.pmem.windows.is_empty());
+                return false;
+            }
+            result.unwrap();
+            true
+        }
+
+        #[test]
+        fn combined_budget_and_registration_unwind() {
+            let kvm = KvmContext::new().unwrap();
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+            let mut vm = Vm::new(kvm.fd()).unwrap();
+            let first = Window::new(BASE, fixture(), 0).unwrap();
+            let weak = Arc::downgrade(&first.mapping);
+            let second = Window::new(BASE + SECTION, fixture(), first.range.end - 1).unwrap();
+            if !prepare_if_supported(&mut vm, kvm.fd(), Arc::from([first, second])) {
+                return;
+            }
+            assert!(matches!(
+                vm.memory_init(&mem, 2),
+                Err(Error::NotEnoughMemorySlots)
+            ));
+            assert_eq!(vm.next_mem_slot, 0);
+
+            // Inject a registration failure on the last window: the kernel
+            // has a conflicting reservation not in the builder's plan.
+            let conflict = kvm_userspace_memory_region {
+                slot: 3,
+                guest_phys_addr: BASE + SECTION,
+                memory_size: 4096,
+                userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
+                flags: 0,
+            };
+            // SAFETY: mem lives until after the VM fd is closed.
+            unsafe {
+                vm.fd.set_user_memory_region(conflict).unwrap();
+            }
+            assert!(matches!(
+                vm.memory_init(&mem, kvm.max_memslots()),
+                Err(Error::SetUserMemoryRegion(_))
+            ));
+            assert_eq!(vm.next_mem_slot, 2);
+            assert!(weak.upgrade().is_some());
+            drop(vm);
+            assert!(weak.upgrade().is_none());
+        }
+
+        #[test]
+        fn readonly_slot_reads_and_traps_a_real_guest_store() {
+            let kvm = KvmContext::new().unwrap();
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+            let mut vm = Vm::new(kvm.fd()).unwrap();
+            let window = Window::new(BASE, fixture(), 0).unwrap();
+            let weak = Arc::downgrade(&window.mapping);
+            if !prepare_if_supported(&mut vm, kvm.fd(), Arc::from([window])) {
+                return;
+            }
+            vm.memory_init(&mem, kvm.max_memslots()).unwrap();
+            assert_eq!(vm.next_mem_slot, 2);
+            assert!(vm.pmem.check_write(BASE - 4, 4).is_ok());
+            assert!(vm.pmem.check_write(BASE + SUBSECTION, 4).is_ok());
+            assert!(!vm.pmem.failed());
+
+            let _ioapic = KvmIoapic::new(vm.fd()).unwrap();
+            let mut cpu = Vcpu::new_x86_64(
+                0,
+                vm.fd(),
+                vm.supported_cpuid().clone(),
+                vm.supported_msrs().clone(),
+                devices::Bus::new(),
+                EventFd::new(0).unwrap(),
+            )
+            .unwrap();
+            cpu.pmem = vm.pmem.clone();
+            let config = VcpuConfig {
+                vcpu_count: 1,
+                ht_enabled: false,
+                cpu_template: None,
+                nested_enabled: false,
+                invariant_tsc: false,
+            };
+            cpu.configure_x86_64(&mem, GuestAddress(0x10000), &config, true, false)
+                .unwrap();
+            // The boot tables identity-map 1 GiB with 2 MiB leaves.
+            // Point leaf 1 at the read-only GPA with a writable guest PTE.
+            mem.write_obj(BASE | 0x83, GuestAddress(0xb000 + 8))
+                .unwrap();
+            // mov ebx, 2 MiB; mov al,[rbx]; mov byte [rbx],0x42; hlt
+            mem.write_slice(
+                &[0xbb, 0, 0, 0x20, 0, 0x8a, 0x03, 0xc6, 0x03, 0x42, 0xf4],
+                GuestAddress(0x10000),
+            )
+            .unwrap();
+            assert!(matches!(
+                cpu.run_emulation(),
+                Err(Error::VcpuUnhandledKvmExit)
+            ));
+            assert!(vm.pmem.failed());
+            assert_eq!(cpu.fd.get_regs().unwrap().rax as u8, b'm');
+            assert!(vm.pmem.check_write(BASE - 1, 2).is_err());
+            assert!(vm.pmem.check_write(BASE + SUBSECTION - 1, 4).is_err());
+            assert!(vm.pmem.check_write(u64::MAX, 2).is_err());
+            drop(vm);
+            assert!(weak.upgrade().is_some());
+            drop(cpu);
+            assert!(weak.upgrade().is_none());
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

@@ -31,6 +31,8 @@ mod mmio;
 #[cfg(feature = "net")]
 pub mod net;
 mod pci;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+pub mod pmem;
 mod queue;
 #[cfg(not(feature = "tee"))]
 pub mod rng;
