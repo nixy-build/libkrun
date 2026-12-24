@@ -2166,6 +2166,18 @@ mod tests {
         use vm_memory::Bytes;
         const BASE: u64 = 1 << 32;
 
+        fn prepare_if_supported(vm: &mut Vm, kvm: &Kvm, windows: Arc<[Window]>) -> bool {
+            let result = vm.prepare_pmem(kvm, windows);
+            if !kvm.check_extension(ReadonlyMem) {
+                assert!(matches!(result, Err(Error::KvmCap(ReadonlyMem))));
+                assert_eq!(vm.next_mem_slot, 0);
+                assert!(vm.pmem.windows.is_empty());
+                return false;
+            }
+            result.unwrap();
+            true
+        }
+
         #[test]
         fn combined_budget_and_registration_unwind() {
             let kvm = KvmContext::new().unwrap();
@@ -2174,8 +2186,9 @@ mod tests {
             let first = Window::new(BASE, fixture(), 0).unwrap();
             let weak = Arc::downgrade(&first.mapping);
             let second = Window::new(BASE + SECTION, fixture(), first.range.end - 1).unwrap();
-            vm.prepare_pmem(kvm.fd(), Arc::from([first, second]))
-                .unwrap();
+            if !prepare_if_supported(&mut vm, kvm.fd(), Arc::from([first, second])) {
+                return;
+            }
             assert!(matches!(
                 vm.memory_init(&mem, 2),
                 Err(Error::NotEnoughMemorySlots)
@@ -2212,7 +2225,9 @@ mod tests {
             let mut vm = Vm::new(kvm.fd()).unwrap();
             let window = Window::new(BASE, fixture(), 0).unwrap();
             let weak = Arc::downgrade(&window.mapping);
-            vm.prepare_pmem(kvm.fd(), Arc::from([window])).unwrap();
+            if !prepare_if_supported(&mut vm, kvm.fd(), Arc::from([window])) {
+                return;
+            }
             vm.memory_init(&mem, kvm.max_memslots()).unwrap();
             assert_eq!(vm.next_mem_slot, 2);
             assert!(vm.pmem.check_write(BASE - 4, 4).is_ok());

@@ -53,7 +53,7 @@ impl Pmem {
 
     fn warn_once(&mut self) {
         if !self.warned {
-            warn!("virtio-pmem: malformed request or queue event");
+            warn!("virtio-pmem: invalid queue or request");
             self.warned = true;
         }
     }
@@ -112,12 +112,15 @@ fn in_ram(mem: &GuestMemoryMmap, addr: GuestAddress, len: u64) -> bool {
 
 fn valid_queue(queue: &Queue, mem: &GuestMemoryMmap) -> bool {
     let n = u64::from(queue.size);
-    n > 0
-        && n <= u64::from(DEPTH)
+    queue.ready
+        && queue.size.is_power_of_two()
+        && queue.size <= queue.max_size.min(DEPTH)
+        && queue.desc_table.0.is_multiple_of(16)
+        && queue.avail_ring.0.is_multiple_of(2)
+        && queue.used_ring.0.is_multiple_of(4)
         && in_ram(mem, queue.desc_table, 16 * n)
         && in_ram(mem, queue.avail_ring, 6 + 2 * n)
         && in_ram(mem, queue.used_ring, 6 + 8 * n)
-        && queue.is_valid(mem)
 }
 
 fn respond(mem: &GuestMemoryMmap, req: &DescriptorChain<'_>) -> bool {
@@ -180,13 +183,19 @@ impl VirtioDevice for Pmem {
         irq: InterruptTransport,
         mut queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
-        if queues.len() != 1 || !valid_queue(&queues[0].queue, &mem) || self.is_activated() {
+        if queues.len() != 1 || self.is_activated() {
             return Err(ActivateError::BadActivate);
         }
         self.activate_evt
             .write(1)
             .map_err(|_| ActivateError::BadActivate)?;
-        self.request = queues.pop();
+        // The transport consumes the queues and expects activation to succeed.
+        // Keep malformed guest rings inert until the next transport reset.
+        if valid_queue(&queues[0].queue, &mem) {
+            self.request = queues.pop();
+        } else {
+            self.warn_once();
+        }
         self.state = DeviceState::Activated(mem, irq);
         Ok(())
     }

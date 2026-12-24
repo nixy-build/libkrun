@@ -146,7 +146,7 @@ fn bad_chains_cannot_write_even_a_partial_status() {
 }
 
 #[test]
-fn activation_rejects_a_ring_spanning_a_hole_or_a_device_window() {
+fn ring_spanning_a_hole_or_device_window_is_invalid() {
     let mem = GuestMemoryMmap::from_ranges(&[
         (GuestAddress(0), 65536),
         (GuestAddress(65536 + 4096), 4096),
@@ -158,15 +158,54 @@ fn activation_rejects_a_ring_spanning_a_hole_or_a_device_window() {
     queue.used_ring = GuestAddress(65536 + 4096 - 512);
     assert!(!valid_queue(&queue, &mem));
     queue.used_ring = GuestAddress(1 << 32);
-    let mut dev = Pmem::new(1 << 32, 1 << 21).unwrap();
-    let kick = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
-    assert!(
-        dev.activate(
-            mem,
-            InterruptTransport::from_handler(Arc::new(Irq)),
-            vec![DeviceQueue::new(queue, kick)]
-        )
-        .is_err()
-    );
-    assert!(!dev.is_activated());
+    assert!(!valid_queue(&queue, &mem));
+    queue.used_ring = GuestAddress(u64::MAX - 3);
+    assert!(!valid_queue(&queue, &mem));
+}
+
+#[test]
+fn mmio_bad_rings_stay_inert_and_reset_allows_an_exact_fit() {
+    use crate::bus::BusDevice;
+    use crate::legacy::DummyIrqChip;
+    use crate::virtio::device_status::{ACKNOWLEDGE, DRIVER, DRIVER_OK, FEATURES_OK, INIT};
+    use crate::virtio::mmio::MmioTransport;
+
+    let mem = ram();
+    let pmem = Arc::new(Mutex::new(Pmem::new(1 << 32, 1 << 21).unwrap()));
+    let mut transport = MmioTransport::new(mem, DummyIrqChip::new().into(), pmem.clone()).unwrap();
+    let mut configure = |size, ready, desc, avail, used| {
+        let mut write = |reg, value: u32| transport.write(0, reg, &value.to_le_bytes());
+        write(0x70, INIT);
+        write(0x70, ACKNOWLEDGE);
+        write(0x70, ACKNOWLEDGE | DRIVER);
+        write(0x70, ACKNOWLEDGE | DRIVER | FEATURES_OK);
+        write(0x38, size);
+        write(0x80, desc);
+        write(0x90, avail);
+        write(0xa0, used);
+        write(0x44, ready);
+        write(0x70, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+        write(0x50, 0);
+    };
+    // Place the descriptor table flush with the end of the last RAM page.
+    let last = 65536 - 16 * 128;
+    for (size, ready, desc, avail, used) in [
+        (0, 1, last, 0, 4096),
+        (3, 1, last, 0, 4096),
+        (256, 1, 0, 8192, 16384),
+        (128, 0, last, 0, 4096),
+        (128, 1, last + 16, 0, 4096),
+        (128, 1, last - 1, 0, 4096),
+        (128, 1, last, 1, 4096),
+        (128, 1, last, 0, 4098),
+        (128, 1, last, 0, 65536),
+    ] {
+        configure(size, ready, desc, avail, used);
+        let device = pmem.lock().unwrap();
+        assert!(device.is_activated() && device.warned && device.request.is_none());
+    }
+
+    configure(128, 1, last, 0, 4096);
+    let device = pmem.lock().unwrap();
+    assert!(device.is_activated() && device.request.is_some());
 }
