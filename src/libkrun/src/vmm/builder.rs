@@ -838,6 +838,12 @@ pub fn build_microvm(
     #[cfg(not(any(feature = "gpu", feature = "vhost-user")))]
     let gpu_shm_size: Option<usize> = None;
     let use_vhost_user = requirements.iter().any(|r| r.process_shareable_memory);
+    #[cfg(target_os = "linux")]
+    if vm_resources.mergeable_ram && (use_vhost_user || cfg!(feature = "tee")) {
+        return Err(StartMicrovmError::GuestMemoryMmap(
+            "mergeable RAM is incompatible with process-shareable or confidential memory".into(),
+        ));
+    }
     #[cfg(target_os = "macos")]
     let ram_in_blocks = requirements.iter().any(|r| r.replaces_guest_ram);
 
@@ -882,6 +888,20 @@ pub fn build_microvm(
         vm_resources.transparent_huge_pages,
         #[cfg(feature = "tee")]
         fw_range_for_mem,
+    )?;
+
+    #[cfg(target_os = "linux")]
+    let guest_memory = prepare_mergeable_ram(
+        guest_memory,
+        vm_resources.mergeable_ram,
+        |addr, len, advice| {
+            // SAFETY: the RAM map owns this entire live region. MADV_MERGEABLE
+            // preserves its contents and does not change access permissions.
+            if unsafe { libc::madvise(addr, len, advice) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        },
     )?;
 
     let vcpu_config = vm_resources.vcpu_config();
@@ -2113,6 +2133,41 @@ fn map_ram_in_blocks(
     }
 }
 
+// Take ownership before the first advice. On failure, the unregistered
+// mappings (including any already advised) are unmapped together.
+#[cfg(target_os = "linux")]
+fn prepare_mergeable_ram(
+    ram: GuestMemoryMmap,
+    enabled: bool,
+    mut advise: impl FnMut(*mut libc::c_void, usize, libc::c_int) -> io::Result<()>,
+) -> Result<GuestMemoryMmap, StartMicrovmError> {
+    if !enabled {
+        return Ok(ram);
+    }
+
+    // Kernel bundles can insert a borrowed mapping alongside ordinary RAM.
+    // A successful madvise alone does not establish eligibility for KSM.
+    for region in ram.iter() {
+        let flags = region.flags();
+        if !region.owned()
+            || region.file_offset().is_some()
+            || flags & libc::MAP_TYPE != libc::MAP_PRIVATE
+            || flags & libc::MAP_ANONYMOUS == 0
+            || flags & libc::MAP_HUGETLB != 0
+        {
+            return Err(StartMicrovmError::GuestMemoryMmap(
+                "mergeable RAM requires private anonymous guest memory".into(),
+            ));
+        }
+    }
+    for region in ram.iter() {
+        advise(region.as_ptr().cast(), region.size(), libc::MADV_MERGEABLE).map_err(|e| {
+            StartMicrovmError::GuestMemoryMmap(format!("MADV_MERGEABLE failed: {e}"))
+        })?;
+    }
+    Ok(ram)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn create_guest_memory(
     mem_size: usize,
@@ -2881,6 +2936,116 @@ pub mod tests {
 
     use super::*;
     use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
+
+    #[cfg(target_os = "linux")]
+    mod mergeable_ram {
+        use super::*;
+        use std::fs::File;
+        use vm_memory::mmap::MmapRegionBuilder;
+        use vm_memory::{FileOffset, GuestRegionMmap, MmapRegion};
+
+        fn split_ram() -> GuestMemoryMmap {
+            GuestMemoryMmap::from_ranges(&[
+                (GuestAddress(0), 0x10000),
+                (GuestAddress(0x40000), 0x20000),
+            ])
+            .unwrap()
+        }
+
+        #[test]
+        fn default_skips_advice() {
+            let resources = VmResources::default();
+            prepare_mergeable_ram(split_ram(), resources.mergeable_ram, |_, _, _| {
+                panic!("unexpected madvise")
+            })
+            .unwrap();
+        }
+
+        #[test]
+        fn exact_ranges_exclude_a_later_file_mapping() {
+            let ram = split_ram();
+            let mut calls = Vec::new();
+            let ram = prepare_mergeable_ram(ram, true, |addr, len, advice| {
+                calls.push((addr, len, advice));
+                Ok(())
+            })
+            .unwrap();
+
+            let file = FileOffset::new(File::open("/proc/self/exe").unwrap(), 0);
+            let mapping = MmapRegionBuilder::new(0x10000)
+                .with_file_offset(file)
+                .with_mmap_prot(libc::PROT_READ)
+                .with_mmap_flags(libc::MAP_PRIVATE)
+                .build()
+                .unwrap();
+            let extra = GuestRegionMmap::new(mapping, GuestAddress(0x90000)).unwrap();
+            let combined = ram.insert_region(Arc::new(extra)).unwrap();
+            assert_eq!(combined.num_regions(), 3);
+            let host = |gpa| ram.get_host_address(GuestAddress(gpa)).unwrap().cast();
+            assert_eq!(
+                calls,
+                [
+                    (host(0), 0x10000, libc::MADV_MERGEABLE),
+                    (host(0x40000), 0x20000, libc::MADV_MERGEABLE),
+                ]
+            );
+            assert!(
+                prepare_mergeable_ram(combined, true, |_, _, _| {
+                    panic!("file-backed region escaped preflight")
+                })
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn shared_anonymous_mapping_is_refused() {
+            let shared = MmapRegionBuilder::new(0x10000)
+                .with_mmap_flags(libc::MAP_SHARED | libc::MAP_ANONYMOUS)
+                .build()
+                .unwrap();
+            let region = GuestRegionMmap::new(shared, GuestAddress(0)).unwrap();
+            let memory = GuestMemoryMmap::from_regions(vec![region]).unwrap();
+            assert!(prepare_mergeable_ram(memory, true, |_, _, _| panic!("shared RAM")).is_err());
+        }
+
+        #[test]
+        fn borrowed_memory_is_never_advised() {
+            let owner = MmapRegion::<()>::new(0x10000).unwrap();
+            // SAFETY: owner outlives the borrowed view; neither accesses the bytes.
+            let borrowed = unsafe {
+                MmapRegion::build_raw(owner.as_ptr(), owner.size(), owner.prot(), owner.flags())
+            }
+            .unwrap();
+            let region = GuestRegionMmap::new(borrowed, GuestAddress(0)).unwrap();
+            let memory = GuestMemoryMmap::from_regions(vec![region]).unwrap();
+            assert!(prepare_mergeable_ram(memory, true, |_, _, _| panic!("borrowed RAM")).is_err());
+        }
+
+        #[test]
+        fn second_failure_drops_every_region_and_stops_advising() {
+            let regions: Vec<_> = (0..3)
+                .map(|i| {
+                    let mapping = MmapRegion::new(0x10000).unwrap();
+                    Arc::new(GuestRegionMmap::new(mapping, GuestAddress(i * 0x20000)).unwrap())
+                })
+                .collect();
+            let weak: Vec<_> = regions.iter().map(Arc::downgrade).collect();
+            let ram = GuestMemoryMmap::from_arc_regions(regions).unwrap();
+            let mut calls = 0;
+            let result = prepare_mergeable_ram(ram, true, |_, _, _| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(io::Error::from_raw_os_error(libc::ENOMEM));
+                }
+                Ok(())
+            });
+            assert!(
+                matches!(result, Err(StartMicrovmError::GuestMemoryMmap(ref e)) if e.contains("MADV_MERGEABLE"))
+            );
+            assert_eq!(calls, 2);
+            assert!(weak.iter().all(|region| region.upgrade().is_none()));
+        }
+    }
 
     #[allow(unused)]
     fn default_guest_memory(

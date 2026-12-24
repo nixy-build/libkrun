@@ -60,6 +60,8 @@ pub struct VmmBuilder<'vmm> {
     invariant_tsc: bool,
     split_irqchip: bool,
     transparent_huge_pages: bool,
+    #[cfg(target_os = "linux")]
+    mergeable_ram: bool,
     acpi: bool,
     smbios_oem_strings: Vec<String>,
     shutdown_support: bool,
@@ -207,6 +209,18 @@ impl<'vmm> VmmBuilder<'vmm> {
         }
         self.split_irqchip = enabled;
         Ok(self)
+    }
+
+    /// Allow Linux KSM to merge identical pages of private anonymous guest RAM.
+    ///
+    /// Off by default. Enable only for mutually trusted workloads: page sharing
+    /// can expose timing information. This does not start the host KSM scanner.
+    /// Building fails if RAM is incompatible or the kernel refuses the advice.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn mergeable_ram(&mut self, enabled: bool) -> &mut Self {
+        self.mergeable_ram = enabled;
+        self
     }
 
     /// Ask for transparent huge pages for guest memory.
@@ -592,6 +606,14 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
 
     #[cfg(feature = "aws-nitro")]
     if let PayloadKind::Nitro(nitro_config) = payload.kind {
+        #[cfg(target_os = "linux")]
+        if builder_cfg.mergeable_ram {
+            return Err(ConfigurationError::conflicting(
+                "mergeable_ram",
+                "payload",
+                "Nitro does not expose private anonymous guest RAM",
+            ));
+        }
         let enclave = nitro_config.into_enclave(vcpus_count, ram_mib as usize)?;
         return Ok(Vmm {
             connection: ControlConnection::new(),
@@ -685,6 +707,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
     #[cfg(target_os = "linux")]
     {
         vm_resources.transparent_huge_pages = builder_cfg.transparent_huge_pages;
+        vm_resources.mergeable_ram = builder_cfg.mergeable_ram;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = builder_cfg.transparent_huge_pages;
@@ -776,6 +799,16 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mergeable_ram_is_opt_in() {
+        let mut builder = VmmBuilder::new();
+        assert!(!builder.mergeable_ram);
+        assert!(builder.mergeable_ram(true).mergeable_ram);
+        assert!(!builder.mergeable_ram(false).mergeable_ram);
+    }
+
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
     use std::path::Path;
 
