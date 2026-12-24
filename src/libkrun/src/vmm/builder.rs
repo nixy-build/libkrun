@@ -798,6 +798,15 @@ pub fn build_microvm(
     };
 
     let requirements = device_manager.requirements();
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    if pci_enabled && requirements.iter().any(|r| r.pmem.is_some()) {
+        return Err(StartMicrovmError::PciSharedMemoryNotSupported);
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let legacy_rtc = !requirements.iter().any(|r| r.replaces_legacy_rtc);
     #[cfg(all(
@@ -969,6 +978,25 @@ pub fn build_microvm(
     }
 
     // Only the hypervisor registers device SHM alongside RAM. Virtio queues use guest_memory.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    let mut shm_manager = shm_manager;
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    for (index, requirement) in requirements.iter().enumerate() {
+        if let Some(mapping) = &requirement.pmem {
+            shm_manager
+                .reserve_pmem(index, mapping.clone(), &mut arch_memory_info)
+                .map_err(StartMicrovmError::ShmCreate)?;
+        }
+    }
+
     let hypervisor_memory = shm_manager
         .hypervisor_memory(&guest_memory)
         .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
@@ -978,6 +1006,12 @@ pub fn build_microvm(
         &hypervisor_memory,
         &mut arch_memory_info,
         vm_resources.nested_enabled,
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(any(feature = "tee", feature = "aws-nitro"))
+        ))]
+        shm_manager.pmem_windows(),
     )?;
     #[cfg(all(not(feature = "tee"), target_os = "windows"))]
     #[allow(unused_mut)]
@@ -2418,11 +2452,25 @@ pub(crate) fn setup_vm(
     guest_memory: &GuestMemoryMmap,
     _arch_mem_info: &mut ArchMemoryInfo,
     _nested_enabled: bool,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    pmem: Arc<[device_manager::pmem::Window]>,
 ) -> std::result::Result<Vm, StartMicrovmError> {
     let kvm = KvmContext::new()
         .map_err(Error::KvmContext)
         .map_err(StartMicrovmError::Internal)?;
     let mut vm = Vm::new(kvm.fd())
+        .map_err(Error::Vm)
+        .map_err(StartMicrovmError::Internal)?;
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    vm.prepare_pmem(kvm.fd(), pmem)
         .map_err(Error::Vm)
         .map_err(StartMicrovmError::Internal)?;
     vm.memory_init(guest_memory, kvm.max_memslots())
@@ -3222,7 +3270,18 @@ pub mod tests {
 
         let (guest_memory, mut arch_memory_info, _shm_manager, _payload_config) =
             default_guest_memory(128).unwrap();
-        let vm = setup_vm(&guest_memory, &mut arch_memory_info, false).unwrap();
+        let vm = setup_vm(
+            &guest_memory,
+            &mut arch_memory_info,
+            false,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            Arc::default(),
+        )
+        .unwrap();
         let _kvmioapic = KvmIoapic::new(vm.fd()).unwrap();
 
         // Dummy entry_addr, vcpus will not boot.
@@ -3285,7 +3344,18 @@ pub mod tests {
     fn test_create_vcpus_aarch64() {
         let (guest_memory, mut arch_memory_info, _shm_manager, _payload_config) =
             default_guest_memory(128).unwrap();
-        let vm = setup_vm(&guest_memory, &mut arch_memory_info, false).unwrap();
+        let vm = setup_vm(
+            &guest_memory,
+            &mut arch_memory_info,
+            false,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            Arc::default(),
+        )
+        .unwrap();
         let vcpu_count = 2;
 
         let vcpu_config = VcpuConfig {

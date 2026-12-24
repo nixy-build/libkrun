@@ -263,7 +263,18 @@ mod tests {
         ])
         .unwrap();
         let mut arch_mem_info = arch::ArchMemoryInfo::default();
-        let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
+        let vm = builder::setup_vm(
+            &guest_mem,
+            &mut arch_mem_info,
+            false,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            std::sync::Arc::default(),
+        )
+        .unwrap();
         let _kvmioapic = KvmIoapic::new(vm.fd()).unwrap();
 
         let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED);
@@ -305,7 +316,18 @@ mod tests {
     fn test_pci_reports_exhausted_shared_irqs() {
         let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0x0), 0x1000)]).unwrap();
         let mut arch_mem_info = arch::ArchMemoryInfo::default();
-        let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
+        let vm = builder::setup_vm(
+            &guest_mem,
+            &mut arch_mem_info,
+            false,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            std::sync::Arc::default(),
+        )
+        .unwrap();
 
         let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_BASE, &[]);
         // Another manager already took the only IRQ.

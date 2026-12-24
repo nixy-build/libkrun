@@ -245,6 +245,14 @@ impl Vmm {
         self.vcpus_handles.reserve(vcpu_count);
 
         for mut vcpu in vcpus.drain(..) {
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            {
+                vcpu.pmem = self.vm.pmem.clone();
+            }
             vcpu.set_mmio_bus(self.mmio_device_manager.bus.clone());
 
             self.vcpus_handles
@@ -553,6 +561,14 @@ impl Vmm {
 
     /// Stops with `exit_code` unless the guest's init set one, which takes precedence.
     fn stop_guest(&mut self, exit_code: u8) -> ! {
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(any(feature = "tee", feature = "aws-nitro"))
+        ))]
+        if self.vm.pmem.failed() {
+            self.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
+        }
         let vmm_exit_code = self.exit_code.load(Ordering::SeqCst);
         if vmm_exit_code != i32::MAX {
             debug!("using vmm exit code: {vmm_exit_code}");

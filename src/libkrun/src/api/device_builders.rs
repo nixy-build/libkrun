@@ -71,6 +71,12 @@ fn os_error<E: std::fmt::Display>(action: &'static str) -> impl FnOnce(E) -> Con
 #[derive(Default)]
 #[non_exhaustive]
 pub struct DeviceRequirements {
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    pub(crate) pmem: Option<Arc<crate::vmm::device_manager::pmem::Mapping>>,
     /// Size of shared memory (DAX) window needed, if any.
     pub shm_size: Option<usize>,
     // TODO: unify fs and gpu shm into a single SHM abstraction
@@ -1532,6 +1538,77 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
         ctx.register(self.inner)
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+mod pmem {
+    use super::*;
+    use crate::vmm::device_manager::pmem::Mapping;
+    use devices::virtio::pmem::Pmem;
+    use std::fs::File;
+
+    /// A host file exposed as read-only persistent memory over virtio-mmio.
+    ///
+    /// The caller must keep the backing inode immutable, including its length,
+    /// until the VM has stopped. A read-only descriptor does not seal the file
+    /// against modification by other writers.
+    pub struct ReadOnlyPmemDevice {
+        mapping: Arc<Mapping>,
+    }
+
+    impl ReadOnlyPmemDevice {
+        /// Consume a read-only regular file of nonzero size in multiples of 2 MiB.
+        /// The mapping takes no ownership of the file descriptor.
+        pub fn from_file(file: File) -> Result<Self, ConfigurationError> {
+            let mapping = Mapping::new(file)
+                .map_err(|e| ConfigurationError::invalid_arg("file", e.to_string()))?;
+            Ok(Self {
+                mapping: Arc::new(mapping),
+            })
+        }
+    }
+
+    impl sealed::Device for ReadOnlyPmemDevice {}
+
+    impl<'vmm> AttachDevice<'vmm> for ReadOnlyPmemDevice {
+        fn requirements(&self) -> DeviceRequirements {
+            DeviceRequirements {
+                pmem: Some(self.mapping.clone()),
+                ..Default::default()
+            }
+        }
+
+        fn attach(
+            self: Box<Self>,
+            ctx: &mut AttachContext<'_, 'vmm>,
+        ) -> Result<(), ConfigurationError> {
+            let window =
+                ctx.vmm.shm_manager.pmem(ctx.device_index).ok_or_else(|| {
+                    ConfigurationError::Internal("no reserved pmem window".into())
+                })?;
+            if !Arc::ptr_eq(&window.mapping, &self.mapping) {
+                return Err(ConfigurationError::Internal(
+                    "pmem window identity mismatch".into(),
+                ));
+            }
+            let device = Pmem::new(window.range.start, window.range.end - window.range.start)
+                .map_err(os_error("create pmem queue"))?;
+            let device = Arc::new(Mutex::new(device));
+            ctx.subscribe_events(device.clone())?;
+            ctx.register(device)
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+pub use pmem::ReadOnlyPmemDevice;
 
 /// A virtio entropy source (RNG) device.
 #[cfg(not(feature = "tee"))]

@@ -1,6 +1,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+use super::pmem::{Mapping, Window};
 use arch::ArchMemoryInfo;
 use vm_memory::mmap::FromRangesError;
 use vm_memory::region::GuestRegionCollectionError;
@@ -20,6 +26,12 @@ pub struct ShmManager {
     next_guest_addr: u64,
     #[allow(unused)]
     page_size: usize,
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    pmem: BTreeMap<usize, Window>,
     fs_regions: BTreeMap<usize, Arc<GuestRegionMmap>>,
     gpu_region: Option<Arc<GuestRegionMmap>>,
     #[cfg(feature = "vhost-user")]
@@ -31,11 +43,62 @@ impl ShmManager {
         Self {
             next_guest_addr: info.shm_start_addr,
             page_size: info.page_size,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            pmem: BTreeMap::new(),
             fs_regions: BTreeMap::new(),
             gpu_region: None,
             #[cfg(feature = "vhost-user")]
             vhost_user_regions: BTreeMap::new(),
         }
+    }
+
+    // Allocate last, sharing the checked cursor, but never the writable
+    // region iterator used for DAX, queues and ordinary memory.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    pub fn reserve_pmem(
+        &mut self,
+        index: usize,
+        mapping: Arc<Mapping>,
+        info: &mut ArchMemoryInfo,
+    ) -> Result<(), Error> {
+        if self.pmem.contains_key(&index) {
+            return Err(Error::OutOfSpace);
+        }
+        let occupied = info
+            .guest_last_addr
+            .max(info.ram_last_addr.saturating_sub(1));
+        let window =
+            Window::new(self.next_guest_addr, mapping, occupied).ok_or(Error::OutOfSpace)?;
+        self.next_guest_addr = window.range.end;
+        info.guest_last_addr = window.range.end - 1;
+        self.pmem.insert(index, window);
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    pub fn pmem(&self, index: usize) -> Option<&Window> {
+        self.pmem.get(&index)
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    pub fn pmem_windows(&self) -> Arc<[Window]> {
+        self.pmem.values().cloned().collect()
     }
 
     pub fn regions(&self) -> impl Iterator<Item = &Arc<GuestRegionMmap>> {

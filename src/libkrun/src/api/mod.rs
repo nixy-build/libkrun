@@ -42,6 +42,12 @@ pub use device_builders::NetFlags;
 pub use device_builders::PciDeviceManager;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 pub use device_builders::PermissionSemantics;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+pub use device_builders::ReadOnlyPmemDevice;
 #[cfg(not(feature = "tee"))]
 pub use device_builders::RngDevice;
 #[cfg(target_os = "linux")]

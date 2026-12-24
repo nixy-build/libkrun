@@ -423,7 +423,18 @@ mod tests {
     fn test_register_virtio_device() {
         let guest_mem = guest_memory();
         let mut arch_mem_info = arch::ArchMemoryInfo::default();
-        let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
+        let vm = builder::setup_vm(
+            &guest_mem,
+            &mut arch_mem_info,
+            false,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            std::sync::Arc::default(),
+        )
+        .unwrap();
         let mut device_manager = MMIODeviceManager::new(
             &mut 0xd000_0000,
             IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
@@ -447,7 +458,18 @@ mod tests {
     fn test_register_too_many_devices() {
         let guest_mem = guest_memory();
         let mut arch_mem_info = arch::ArchMemoryInfo::default();
-        let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
+        let vm = builder::setup_vm(
+            &guest_mem,
+            &mut arch_mem_info,
+            false,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            std::sync::Arc::default(),
+        )
+        .unwrap();
         let mut device_manager = MMIODeviceManager::new(
             &mut 0xd000_0000,
             IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
@@ -546,7 +568,18 @@ mod tests {
     fn test_device_info() {
         let guest_mem = guest_memory();
         let mut arch_mem_info = arch::ArchMemoryInfo::default();
-        let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
+        let vm = builder::setup_vm(
+            &guest_mem,
+            &mut arch_mem_info,
+            false,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            std::sync::Arc::default(),
+        )
+        .unwrap();
         let mut device_manager = MMIODeviceManager::new(
             &mut 0xd000_0000,
             IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
@@ -573,7 +606,18 @@ mod tests {
     fn test_virtio_mmio_devices() {
         let guest_mem = guest_memory();
         let mut arch_mem_info = arch::ArchMemoryInfo::default();
-        let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
+        let vm = builder::setup_vm(
+            &guest_mem,
+            &mut arch_mem_info,
+            false,
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                not(any(feature = "tee", feature = "aws-nitro"))
+            ))]
+            std::sync::Arc::default(),
+        )
+        .unwrap();
         let mut device_manager = MMIODeviceManager::new(
             &mut 0xd000_0000,
             IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
