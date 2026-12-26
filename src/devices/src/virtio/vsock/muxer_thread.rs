@@ -544,5 +544,97 @@ mod tests {
             assert_eq!(vq.used.idx.get(), 1);
             assert!(rxq.lock().unwrap().is_empty());
         }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn ram_gate_blocks_muxer_socket_event_while_closed_and_completes_on_open() {
+            use crate::legacy::DummyIrqChip;
+            use crate::virtio::queue::tests::VirtQueue;
+            use crate::virtio::ram_gate;
+            use std::time::{Duration, Instant};
+            use utils::eventfd::EFD_NONBLOCK;
+
+            const VIRTQ_DESC_F_WRITE: u16 = 2;
+
+            let _guard = ram_gate::test_lock();
+            let owner = ram_gate::claim().expect("claim gate");
+
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            vq.dtable[0].addr.set(0x1000);
+            vq.dtable[0].len.set(128);
+            vq.dtable[0].flags.set(VIRTQ_DESC_F_WRITE);
+            vq.avail.ring[0].set(0);
+            vq.avail.idx.set(1);
+            let queue = Arc::new(Mutex::new(vq.create_queue()));
+
+            let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
+            let proxies = Arc::new(RwLock::new(ProxyTable::default()));
+            let epoll = Epoll::new().unwrap();
+            let (reaper_tx, _reaper_rx) = unbounded();
+            let rx_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+            let muxer = MuxerThread::new(
+                3,
+                epoll,
+                Arc::clone(&rxq),
+                Arc::clone(&proxies),
+                mem.clone(),
+                queue,
+                InterruptTransport::new(DummyIrqChip::new().into(), "vsock-sock-gate".into())
+                    .unwrap(),
+                reaper_tx,
+                HashMap::new(),
+                rx_evt,
+            );
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let proxy_fd = socket.as_raw_fd();
+            let proxy = UnixProxy::new_reverse(
+                7,
+                muxer.cid,
+                7,
+                0,
+                socket.into(),
+                muxer.mem.clone(),
+                muxer.queue.clone(),
+                muxer.rxq.clone(),
+            );
+            let key = proxies.write().unwrap().insert(7, Box::new(proxy));
+            muxer
+                .epoll
+                .ctl(
+                    ControlOperation::Add,
+                    proxy_fd,
+                    &EpollEvent::new(EventSet::IN | EventSet::HANG_UP, key.token),
+                )
+                .unwrap();
+            muxer.run();
+
+            // Let muxer finish initial empty drain_rxq and park in epoll.wait().
+            thread::sleep(Duration::from_millis(30));
+            assert!(
+                owner.close(Instant::now() + Duration::from_secs(1)),
+                "close must succeed while muxer is idle in epoll.wait()"
+            );
+
+            // Drop the peer socket to fire an epoll event on the proxy fd while gate is closed.
+            drop(peer);
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                proxies.read().unwrap().len(),
+                1,
+                "muxer socket event must block on ram_gate::enter() while gate is closed"
+            );
+            assert_eq!(vq.used.idx.get(), 0);
+
+            owner.open();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while (proxies.read().unwrap().len() > 0 || vq.used.idx.get() < 1)
+                && Instant::now() < dl
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(proxies.read().unwrap().is_empty());
+            assert_eq!(vq.used.idx.get(), 1);
+        }
     }
 }

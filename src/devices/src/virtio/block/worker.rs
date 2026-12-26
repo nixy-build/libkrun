@@ -483,7 +483,6 @@ impl BlockWorker {
                 #[cfg(target_os = "linux")]
                 &_pass,
             );
-            let mut rebuilt = false;
             if pool.pending == pool.workers.len() {
                 drop(writer);
                 drop(status_writer);
@@ -499,7 +498,6 @@ impl BlockWorker {
                 let (c_head, len) = write_read_completion(mem, completion);
                 self.add_used(c_head, len);
                 self.signal_used_queue();
-                rebuilt = true;
                 writer = match Writer::from_guest_buffers(mem, buffers.iter().copied()) {
                     Ok(w) => w,
                     Err(e) => {
@@ -535,7 +533,6 @@ impl BlockWorker {
                     }
                 };
             }
-            let _ = rebuilt;
             if !data_len.is_multiple_of(512) {
                 self.complete_request(
                     head_index,
@@ -1196,18 +1193,134 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    struct BlockingStorage {
+        data: Vec<u8>,
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        helper: imago::storage::drivers::CommonStorageHelper,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl std::fmt::Debug for BlockingStorage {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BlockingStorage")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl std::fmt::Display for BlockingStorage {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("BlockingStorage")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Storage for BlockingStorage {
+        fn mem_align(&self) -> usize {
+            1
+        }
+        fn req_align(&self) -> usize {
+            1
+        }
+        fn size(&self) -> std::io::Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+        unsafe fn pure_readv(
+            &self,
+            mut bufv: imago::io_buffers::IoVectorMut<'_>,
+            offset: u64,
+        ) -> std::io::Result<()> {
+            self.entered.wait();
+            let (lock, cv) = &*self.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+            let off = offset as usize;
+            let len = bufv.len() as usize;
+            let mut bounce = vec![0u8; len];
+            let copy_len = self.data.len().saturating_sub(off).min(len);
+            if copy_len > 0 {
+                bounce[..copy_len].copy_from_slice(&self.data[off..off + copy_len]);
+            }
+            bufv.copy_from_slice(&bounce);
+            Ok(())
+        }
+        unsafe fn pure_writev(
+            &self,
+            _bufv: imago::io_buffers::IoVector<'_>,
+            _offset: u64,
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn sync(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        unsafe fn invalidate_cache(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn get_storage_helper(&self) -> &imago::storage::drivers::CommonStorageHelper {
+            &self.helper
+        }
+        fn resize(
+            &self,
+            _new_size: u64,
+            _prealloc_mode: imago::storage::PreallocateMode,
+        ) -> std::io::Result<()> {
+            Err(std::io::Error::other("fixed size"))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn blocking_test_disk(
+        fill: u8,
+        entered: Arc<std::sync::Barrier>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    ) -> DiskProperties {
+        let storage = BlockingStorage {
+            data: vec![fill; 1024],
+            entered,
+            release,
+            helper: Default::default(),
+        };
+        let raw = Raw::<Box<dyn DynStorage>>::open_image(Box::new(storage), true).unwrap();
+        DiskProperties::new(
+            Arc::new(RwLock::new(FormatAccess::new(raw))),
+            Vec::new(),
+            CacheType::Unsafe,
+        )
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn ram_gate_close_times_out_during_disk_op_inside_pass() {
         use crate::virtio::ram_gate;
-        use std::sync::Barrier;
+        use std::sync::{Barrier, Condvar, Mutex};
         use std::time::{Duration, Instant};
 
         let _guard = ram_gate::test_lock();
         let owner = ram_gate::claim().expect("claim gate");
-        let disk = test_disk(false);
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let disk = blocking_test_disk(0x33, Arc::clone(&entered), Arc::clone(&release));
 
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
         let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
+        create_descriptor_chain(
+            &mem,
+            GuestAddress(0),
+            GuestAddress(0x1000),
+            vec![
+                (DescriptorType::Readable, 16),
+                (DescriptorType::Writable, 513),
+            ],
+            0,
+        )
+        .unwrap();
         mem.write_obj(
             RequestHeader {
                 request_type: VIRTIO_BLK_T_IN,
@@ -1217,50 +1330,134 @@ mod tests {
             GuestAddress(0x1000),
         )
         .unwrap();
-        let mut worker = BlockWorker::new(
-            DeviceQueue::new(
-                queue.create_queue(),
-                Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
-            ),
+        queue.avail.ring[0].set(0);
+        queue.avail.idx.set(1);
+
+        let queue_evt = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let stop_fd = EventFd::new(EFD_NONBLOCK).unwrap();
+        let stop_trigger = stop_fd.try_clone().unwrap();
+        let worker = BlockWorker::new(
+            DeviceQueue::new(queue.create_queue(), Arc::clone(&queue_evt)),
             InterruptTransport::new(DummyIrqChip::new().into(), "blk-timeout".into()).unwrap(),
             mem.clone(),
-            DiskProperties::new(Arc::clone(&disk.file), Vec::new(), CacheType::Unsafe).unwrap(),
-            EventFd::new(EFD_NONBLOCK).unwrap(),
+            disk,
+            stop_fd,
             false,
             None,
         );
+        let h = worker.run();
+        queue_evt.write(1).unwrap();
 
-        // Hold the disk's write lock so a synchronous disk read inside dispatch_request
-        // genuinely blocks inside an active RAM gate pass.
-        let disk_guard = disk.file.write().unwrap();
-
-        let started = Arc::new(Barrier::new(2));
-        let started_c = Arc::clone(&started);
-        let mem_t = mem.clone();
-        let h = thread::spawn(move || {
-            let head = create_descriptor_chain(
-                &mem_t,
-                GuestAddress(0),
-                GuestAddress(0x1000),
-                vec![
-                    (DescriptorType::Readable, 16),
-                    (DescriptorType::Writable, 513),
-                ],
-                0,
-            )
-            .unwrap();
-            let pass = ram_gate::enter();
-            started_c.wait();
-            worker.dispatch_request(&mem_t, None, head, pass);
-        });
-        started.wait();
-        thread::sleep(Duration::from_millis(20));
+        // Synchronize from inside pure_readv so we know the real worker thread
+        // is genuinely blocked inside a synchronous disk read under its pass.
+        entered.wait();
 
         assert!(
             !owner.close(Instant::now() + Duration::from_millis(50)),
             "close must time out when a disk operation is blocked inside a pass"
         );
-        drop(disk_guard);
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let dl = Instant::now() + Duration::from_secs(2);
+        while queue.used.idx.get() < 1 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(queue.used.idx.get(), 1);
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(0x1010)).unwrap(), 0x33);
+
+        stop_trigger.write(1).unwrap();
+        h.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ram_gate_blocks_block_completion_event_while_closed() {
+        use crate::virtio::ram_gate;
+        use std::sync::{Barrier, Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let _guard = ram_gate::test_lock();
+        let owner = ram_gate::claim().expect("claim gate");
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let disk = blocking_test_disk(0x55, Arc::clone(&entered), Arc::clone(&release));
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
+        create_descriptor_chain(
+            &mem,
+            GuestAddress(0),
+            GuestAddress(0x1000),
+            vec![
+                (DescriptorType::Readable, 16),
+                (DescriptorType::Writable, 513),
+            ],
+            0,
+        )
+        .unwrap();
+        mem.write_obj(
+            RequestHeader {
+                request_type: VIRTIO_BLK_T_IN,
+                sector: 0,
+                ..Default::default()
+            },
+            GuestAddress(0x1000),
+        )
+        .unwrap();
+        queue.avail.ring[0].set(0);
+        queue.avail.idx.set(1);
+
+        let queue_evt = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let stop_fd = EventFd::new(EFD_NONBLOCK).unwrap();
+        let stop_trigger = stop_fd.try_clone().unwrap();
+        let worker = BlockWorker::new(
+            DeviceQueue::new(queue.create_queue(), Arc::clone(&queue_evt)),
+            InterruptTransport::new(DummyIrqChip::new().into(), "blk-comp".into()).unwrap(),
+            mem.clone(),
+            disk,
+            stop_fd,
+            true,
+            Some(std::num::NonZeroUsize::new(1).unwrap()),
+        );
+        let h = worker.run();
+        queue_evt.write(1).unwrap();
+
+        // Wait until the ReadPool thread enters pure_readv; BlockWorker has already
+        // queued the ReadJob and returned to epoll.wait() with no pass held.
+        entered.wait();
+
+        assert!(
+            owner.close(Instant::now() + Duration::from_secs(1)),
+            "close must succeed while ReadPool executes host-heap disk read"
+        );
+
+        // Release ReadPool so it posts ReadCompletion and fires read_completion_ev_fd
+        // while the RAM gate is closed.
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            queue.used.idx.get(),
+            0,
+            "read completion epoll handler must not touch guest RAM while gate is closed"
+        );
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(0x1010)).unwrap(), 0);
+
+        owner.open();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while queue.used.idx.get() < 1 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(queue.used.idx.get(), 1);
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(0x1010)).unwrap(), 0x55);
+
+        stop_trigger.write(1).unwrap();
         h.join().unwrap();
     }
 }

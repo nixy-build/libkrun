@@ -80,7 +80,7 @@ pub(crate) fn process_tx(
                             // to write more.
                             return;
                         }
-                        break;
+                        break 'descs;
                     }
                 }
             }
@@ -331,6 +331,80 @@ mod tests {
         }
         assert_eq!(vq.used.idx.get(), 1);
         assert_eq!(state.0.lock().unwrap().written, b"stalled-tx");
+
+        stop.store(true, Ordering::Release);
+        h.thread().unpark();
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn tx_write_error_stops_remaining_descriptors_in_chain() {
+        const VIRTQ_DESC_F_NEXT: u16 = 1;
+
+        struct FailSecondOutput {
+            writes: Arc<Mutex<Vec<Vec<u8>>>>,
+            call: usize,
+        }
+        impl PortOutput for FailSecondOutput {
+            fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error> {
+                self.call += 1;
+                if self.call == 2 {
+                    return Err(io::Error::other("injected write error"));
+                }
+                let mut tmp = vec![0u8; buf.len()];
+                buf.copy_to(&mut tmp);
+                self.writes.lock().unwrap().push(tmp);
+                Ok(buf.len())
+            }
+            fn wait_until_writable(&self) {}
+        }
+
+        let _guard = ram_gate::test_lock();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+        mem.write_slice(b"first", GuestAddress(0x1000)).unwrap();
+        mem.write_slice(b"second", GuestAddress(0x1100)).unwrap();
+        mem.write_slice(b"third", GuestAddress(0x1200)).unwrap();
+        vq.dtable[0].addr.set(0x1000);
+        vq.dtable[0].len.set(5);
+        vq.dtable[0].flags.set(VIRTQ_DESC_F_NEXT);
+        vq.dtable[0].next.set(1);
+        vq.dtable[1].addr.set(0x1100);
+        vq.dtable[1].len.set(6);
+        vq.dtable[1].flags.set(VIRTQ_DESC_F_NEXT);
+        vq.dtable[1].next.set(2);
+        vq.dtable[2].addr.set(0x1200);
+        vq.dtable[2].len.set(5);
+        vq.dtable[2].flags.set(0);
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+        let q = vq.create_queue();
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let output: Arc<Mutex<Box<dyn PortOutput + Send>>> =
+            Arc::new(Mutex::new(Box::new(FailSecondOutput {
+                writes: Arc::clone(&writes),
+                call: 0,
+            })));
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "tx-err".into()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_c = Arc::clone(&stop);
+        let mem_c = mem.clone();
+
+        let h = thread::spawn(move || process_tx(mem_c, q, interrupt, output, stop_c));
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        while vq.used.idx.get() < 1 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(vq.used.idx.get(), 1);
+        assert_eq!(vq.used.ring[0].get().len, 5);
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![b"first".to_vec()],
+            "remaining descriptors in chain must not be written after a write error"
+        );
 
         stop.store(true, Ordering::Release);
         h.thread().unpark();

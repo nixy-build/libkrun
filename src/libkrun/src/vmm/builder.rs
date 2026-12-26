@@ -920,27 +920,14 @@ pub fn build_microvm(
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
     let ram_owner = if vm_resources.suspendable {
-        if vm_resources.split_irqchip {
-            return Err(StartMicrovmError::SuspendConfig(
-                "suspendable VM requires in-kernel irqchip".into(),
-            ));
-        }
-        if use_vhost_user || fs_shm_sizes.iter().any(Option::is_some) || gpu_shm_size.is_some() {
-            return Err(StartMicrovmError::SuspendConfig(
-                "suspendable VM is incompatible with vhost-user or SHM devices".into(),
-            ));
-        }
-        if requirements.iter().any(|r| !r.suspend_compatible) {
-            return Err(StartMicrovmError::SuspendConfig(
-                "suspendable VM only supports blk, pmem, vsock without TSI, console, rng, and balloon devices".into(),
-            ));
-        }
-        crate::vmm::suspend::validate_ram_regions(&guest_memory)
-            .map_err(StartMicrovmError::SuspendConfig)?;
-        let owner = devices::virtio::ram_gate::claim().ok_or_else(|| {
-            StartMicrovmError::SuspendConfig("RAM gate is already claimed in this process".into())
-        })?;
-        Some(owner)
+        Some(prepare_suspendable_vm(
+            vm_resources.split_irqchip,
+            use_vhost_user,
+            &fs_shm_sizes,
+            gpu_shm_size,
+            &requirements,
+            &guest_memory,
+        )?)
     } else {
         None
     };
@@ -2248,6 +2235,37 @@ fn prepare_mergeable_ram(
         })?;
     }
     Ok(ram)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+fn prepare_suspendable_vm(
+    split_irqchip: bool,
+    use_vhost_user: bool,
+    fs_shm_sizes: &[Option<usize>],
+    gpu_shm_size: Option<usize>,
+    requirements: &[crate::api::device_builders::DeviceRequirements],
+    guest_memory: &GuestMemoryMmap,
+) -> std::result::Result<devices::virtio::ram_gate::Owner, StartMicrovmError> {
+    if split_irqchip {
+        return Err(StartMicrovmError::SuspendConfig(
+            "suspendable VM requires in-kernel irqchip".into(),
+        ));
+    }
+    if use_vhost_user || fs_shm_sizes.iter().any(Option::is_some) || gpu_shm_size.is_some() {
+        return Err(StartMicrovmError::SuspendConfig(
+            "suspendable VM is incompatible with vhost-user or SHM devices".into(),
+        ));
+    }
+    if requirements.iter().any(|r| !r.suspend_compatible) {
+        return Err(StartMicrovmError::SuspendConfig(
+            "suspendable VM only supports blk, pmem, vsock without TSI, console, rng, and balloon devices".into(),
+        ));
+    }
+    crate::vmm::suspend::validate_ram_regions(guest_memory)
+        .map_err(StartMicrovmError::SuspendConfig)?;
+    devices::virtio::ram_gate::claim().ok_or_else(|| {
+        StartMicrovmError::SuspendConfig("RAM gate is already claimed in this process".into())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3592,5 +3610,78 @@ pub mod tests {
 
         fs::remove_file(kernel_path).unwrap();
         fs::remove_file(initramfs_path).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    fn test_prepare_suspendable_vm_refuses_bad_ram_and_opt_in_violations() {
+        use crate::api::device_builders::DeviceRequirements;
+        use vm_memory::GuestRegionMmap;
+        use vm_memory::mmap::MmapRegion;
+
+        let _guard = crate::vmm::suspend::gate_test_lock();
+        let good_ram = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4 * 4096)]).unwrap();
+        let compat_req = || DeviceRequirements {
+            suspend_compatible: true,
+            ..Default::default()
+        };
+
+        // 1. Non-private-anonymous RAM region is refused even when KSM is off.
+        let shared = MmapRegion::build(
+            None,
+            4 * 4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+        )
+        .unwrap();
+        let bad_ram = GuestMemoryMmap::from_regions(vec![
+            GuestRegionMmap::new(shared, GuestAddress(0)).unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            prepare_suspendable_vm(false, false, &[], None, &[compat_req()], &bad_ram),
+            Err(StartMicrovmError::SuspendConfig(_))
+        ));
+
+        // 2. Split irqchip, vhost-user, SHM, and incompatible device are refused.
+        assert!(matches!(
+            prepare_suspendable_vm(true, false, &[], None, &[compat_req()], &good_ram),
+            Err(StartMicrovmError::SuspendConfig(_))
+        ));
+        assert!(matches!(
+            prepare_suspendable_vm(false, true, &[], None, &[compat_req()], &good_ram),
+            Err(StartMicrovmError::SuspendConfig(_))
+        ));
+        assert!(matches!(
+            prepare_suspendable_vm(
+                false,
+                false,
+                &[Some(4096)],
+                None,
+                &[compat_req()],
+                &good_ram
+            ),
+            Err(StartMicrovmError::SuspendConfig(_))
+        ));
+        assert!(matches!(
+            prepare_suspendable_vm(
+                false,
+                false,
+                &[],
+                None,
+                &[DeviceRequirements::default()],
+                &good_ram
+            ),
+            Err(StartMicrovmError::SuspendConfig(_))
+        ));
+
+        // 3. Valid config claims the RAM gate; a second claim fails cleanly.
+        let owner = prepare_suspendable_vm(false, false, &[], None, &[compat_req()], &good_ram)
+            .expect("valid suspendable config succeeds");
+        assert!(matches!(
+            prepare_suspendable_vm(false, false, &[], None, &[compat_req()], &good_ram),
+            Err(StartMicrovmError::SuspendConfig(_))
+        ));
+        drop(owner);
     }
 }

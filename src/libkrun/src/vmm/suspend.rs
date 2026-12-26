@@ -341,6 +341,7 @@ pub(crate) fn suspend_regions<Ops: MemOps>(
         budget,
         CHUNK_BYTES,
         SYNC_INTERVAL_BYTES,
+        GATE_CLOSE_TIMEOUT,
         pause_vcpus,
         resume_vcpus,
     )
@@ -359,11 +360,14 @@ pub(crate) fn suspend_regions_with_limits<Ops: MemOps>(
     budget: Duration,
     chunk_bytes: usize,
     sync_interval_bytes: u64,
+    gate_close_timeout: Duration,
     pause_vcpus: impl FnOnce() -> Result<(), String>,
     resume_vcpus: impl FnOnce() -> Result<(), String>,
 ) -> Result<SuspendReport, SuspendError> {
     let started = Instant::now();
-    let deadline = started + budget;
+    // `checked_add` avoids panicking on extreme budgets such as `Duration::MAX`;
+    // `None` is treated as an unbounded deadline.
+    let deadline = started.checked_add(budget);
 
     if !power.can_suspend() {
         return Err(SuspendError::NotRunning);
@@ -400,7 +404,7 @@ pub(crate) fn suspend_regions_with_limits<Ops: MemOps>(
 
     // Step 3: close RAM gate.
     let mut resume_vcpus = Some(resume_vcpus);
-    if !owner.close(Instant::now() + GATE_CLOSE_TIMEOUT) {
+    if !owner.close(Instant::now() + gate_close_timeout) {
         if let Err(e) = resume_vcpus.take().expect("resume_vcpus unused")() {
             *power = Power::Failed;
             return Err(SuspendError::Stuck(format!(
@@ -515,7 +519,7 @@ pub(crate) fn suspend_regions_with_limits<Ops: MemOps>(
                 written_since_sync += run_len as u64;
             }
             off = chunk_end;
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(rollback(ops, protected, SuspendError::Deadline, power));
             }
             if sync_interval_bytes > 0 && written_since_sync >= sync_interval_bytes {
@@ -531,7 +535,7 @@ pub(crate) fn suspend_regions_with_limits<Ops: MemOps>(
                     ));
                 }
                 written_since_sync = 0;
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(rollback(ops, protected, SuspendError::Deadline, power));
                 }
             }
@@ -549,7 +553,7 @@ pub(crate) fn suspend_regions_with_limits<Ops: MemOps>(
             power,
         ));
     }
-    if Instant::now() >= deadline {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
         return Err(rollback(ops, protected, SuspendError::Deadline, power));
     }
 
@@ -736,6 +740,9 @@ mod tests {
         fail_mmap_call: Option<usize>,
         fail_mmap_errno: i32,
         mmap_calls: usize,
+        madvise_calls: usize,
+        fail_madvise: bool,
+        mprotect_calls_at_first_pwrite: Option<usize>,
     }
 
     impl MemOps for FakeMemOps {
@@ -756,6 +763,9 @@ mod tests {
             offset: u64,
         ) -> Result<usize, i32> {
             self.pwrite_calls += 1;
+            if self.mprotect_calls_at_first_pwrite.is_none() {
+                self.mprotect_calls_at_first_pwrite = Some(self.mprotect_calls);
+            }
             if self.inject_eintr_once {
                 self.inject_eintr_once = false;
                 return Err(libc::EINTR);
@@ -801,6 +811,10 @@ mod tests {
         }
 
         fn madvise_mergeable(&mut self, addr: *mut u8, len: usize) -> Result<(), i32> {
+            self.madvise_calls += 1;
+            if self.fail_madvise {
+                return Err(libc::EINVAL);
+            }
             self.inner.madvise_mergeable(addr, len)
         }
     }
@@ -888,6 +902,40 @@ mod tests {
                 "image inode matches currently mapped image"
             ))
         ));
+
+        // 7. Read-only descriptor (O_RDONLY, not O_RDWR).
+        let ro_path = std::env::temp_dir().join(format!("libkrun-ro-{}", std::process::id()));
+        let _ = std::fs::remove_file(&ro_path);
+        {
+            let rw = OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&ro_path)
+                .unwrap();
+            rw.set_len(size).unwrap();
+            let ro = File::open(&ro_path).unwrap();
+            std::fs::remove_file(&ro_path).unwrap();
+            drop(rw);
+            assert!(matches!(
+                validate_image(&ro, size, None),
+                Err(SuspendError::Image("file is not open read-write"))
+            ));
+        }
+
+        // 8. Non-regular file (pipe fd).
+        let mut pipe_fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let pipe_r = unsafe { File::from_raw_fd(pipe_fds[0]) };
+        let pipe_w = unsafe { File::from_raw_fd(pipe_fds[1]) };
+        assert!(matches!(
+            validate_image(&pipe_r, size, None),
+            Err(SuspendError::Image("not a regular file"))
+        ));
+        drop((pipe_r, pipe_w));
     }
 
     // -------------------------------------------------------------------------
@@ -1123,6 +1171,7 @@ mod tests {
             Duration::from_secs(5),
             chunk,
             sync_interval,
+            GATE_CLOSE_TIMEOUT,
             || Ok(()),
             || Ok(()),
         )
@@ -1174,6 +1223,7 @@ mod tests {
             Duration::from_secs(5),
             chunk,
             sync_interval,
+            GATE_CLOSE_TIMEOUT,
             || Ok(()),
             move || {
                 resumed_c.store(true, Ordering::SeqCst);
@@ -1211,7 +1261,7 @@ mod tests {
         region.as_mut_slice().fill(0x66);
 
         let mut ops = FakeMemOps {
-            fdatasync_sleep_on_call: Some((1, Duration::from_millis(60))),
+            fdatasync_sleep_on_call: Some((1, Duration::from_millis(350))),
             ..Default::default()
         };
         let span = [RegionSpan {
@@ -1234,9 +1284,10 @@ mod tests {
             &owner,
             false,
             make_unlinked_image(len as u64),
-            Duration::from_millis(30),
+            Duration::from_millis(200),
             chunk,
             sync_interval,
+            GATE_CLOSE_TIMEOUT,
             || Ok(()),
             move || {
                 resumed_c.store(true, Ordering::SeqCst);
@@ -1585,76 +1636,345 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // Subprocess negative control (§6): ungated write faults, syscall -> EFAULT
+    // Duration::MAX, PROT_READ during copy, gate Busy, pause failure, remerged
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn suspend_ram_duration_max_does_not_panic() {
+        let _guard = gate_test_lock();
+        let owner = devices::virtio::ram_gate::claim().expect("claim gate");
+        let len = 4 * PAGE_BYTES;
+        let mut region = AnonRegion::new(len);
+        region.as_mut_slice().fill(0x5A);
+        let span = [RegionSpan {
+            addr: region.ptr,
+            len,
+            file_offset: 0,
+        }];
+        let mut backing = [RamBacking::AsBuilt];
+        let mut image_id = None;
+        let mut power = Power::Running;
+        let mut ops = FakeMemOps::default();
+
+        let report = suspend_regions(
+            &mut ops,
+            &span,
+            &mut backing,
+            &mut image_id,
+            &mut power,
+            &owner,
+            false,
+            make_unlinked_image(len as u64),
+            Duration::MAX,
+            || Ok(()),
+            || Ok(()),
+        )
+        .expect("Duration::MAX budget must not panic");
+        assert_eq!(report.written_bytes, len as u64);
+        assert_eq!(power, Power::Suspended);
+        // Gate must be reopened after success.
+        let _pass = devices::virtio::ram_gate::enter();
+    }
+
+    #[test]
+    fn suspend_regions_prot_read_gate_busy_pause_fail_and_remerged_matrix() {
+        let _guard = gate_test_lock();
+        let owner = devices::virtio::ram_gate::claim().expect("claim gate");
+        let len = 4 * PAGE_BYTES;
+
+        // 1. PROT_READ applied before first pwrite, gate reopened on success,
+        //    and remerged matrix across mergeable_ram=false / true(ok) / true(err).
+        for (mergeable, fail_madvise, expect_remerged, expect_madvise_calls) in [
+            (false, false, false, 0usize),
+            (true, false, true, 1usize),
+            (true, true, false, 1usize),
+        ] {
+            let mut region = AnonRegion::new(len);
+            region.as_mut_slice().fill(0x41);
+            let span = [RegionSpan {
+                addr: region.ptr,
+                len,
+                file_offset: 0,
+            }];
+            let mut backing = [RamBacking::AsBuilt];
+            let mut image_id = None;
+            let mut power = Power::Running;
+            let mut ops = FakeMemOps {
+                fail_madvise,
+                ..Default::default()
+            };
+            let rep = suspend_regions(
+                &mut ops,
+                &span,
+                &mut backing,
+                &mut image_id,
+                &mut power,
+                &owner,
+                mergeable,
+                make_unlinked_image(len as u64),
+                Duration::from_secs(5),
+                || Ok(()),
+                || Ok(()),
+            )
+            .expect("suspend succeeds");
+            assert_eq!(ops.mprotect_history, vec![(len, libc::PROT_READ)]);
+            assert_eq!(ops.mprotect_calls_at_first_pwrite, Some(1));
+            assert_eq!(rep.remerged, expect_remerged);
+            assert_eq!(ops.madvise_calls, expect_madvise_calls);
+            assert_eq!(power, Power::Suspended);
+            // Gate must be open after successful suspend.
+            let _pass = devices::virtio::ram_gate::enter();
+        }
+
+        // 2. Active pass held past gate_close_timeout -> Busy, vCPUs resumed, power Running.
+        let mut region = AnonRegion::new(len);
+        region.as_mut_slice().fill(0x42);
+        let span = [RegionSpan {
+            addr: region.ptr,
+            len,
+            file_offset: 0,
+        }];
+        let mut backing = [RamBacking::AsBuilt];
+        let mut image_id = None;
+        let mut power = Power::Running;
+        let mut ops = FakeMemOps::default();
+        let resumed = Arc::new(AtomicBool::new(false));
+        let resumed_c = Arc::clone(&resumed);
+        let held_pass = devices::virtio::ram_gate::enter();
+        let err = suspend_regions_with_limits(
+            &mut ops,
+            &span,
+            &mut backing,
+            &mut image_id,
+            &mut power,
+            &owner,
+            false,
+            make_unlinked_image(len as u64),
+            Duration::from_secs(5),
+            CHUNK_BYTES,
+            SYNC_INTERVAL_BYTES,
+            Duration::from_millis(30),
+            || Ok(()),
+            move || {
+                resumed_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        drop(held_pass);
+        assert_eq!(err, SuspendError::Busy);
+        assert_eq!(power, Power::Running);
+        assert!(resumed.load(Ordering::SeqCst));
+        assert_eq!(ops.mprotect_calls, 0);
+        // Gate must be open after Busy timeout.
+        let _pass = devices::virtio::ram_gate::enter();
+
+        // 3. Failed pause_vcpus -> terminal Stuck, power Failed.
+        let mut power = Power::Running;
+        let mut ops = FakeMemOps::default();
+        let err = suspend_regions(
+            &mut ops,
+            &span,
+            &mut backing,
+            &mut image_id,
+            &mut power,
+            &owner,
+            false,
+            make_unlinked_image(len as u64),
+            Duration::from_secs(5),
+            || Err("injected pause failure".into()),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, SuspendError::Stuck(_)));
+        assert_eq!(power, Power::Failed);
+        assert_eq!(ops.mprotect_calls, 0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Subprocess negative control (§6): ungated write during suspend_regions
+    // copy faults with SIGSEGV, and syscall into the region returns EFAULT.
     // -------------------------------------------------------------------------
 
     #[test]
     fn subprocess_negative_control_write_faults_and_syscall_returns_efault() {
-        let len = PAGE_BYTES;
+        struct ProbeDuringCopyOps {
+            inner: OsMemOps,
+            probed: bool,
+        }
 
-        // 1. Direct write into PROT_READ memory terminates child with SIGSEGV.
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed");
-        if pid == 0 {
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if ptr == libc::MAP_FAILED {
-                unsafe { libc::_exit(2) };
+        impl MemOps for ProbeDuringCopyOps {
+            fn mprotect(
+                &mut self,
+                addr: *mut u8,
+                len: usize,
+                prot: libc::c_int,
+            ) -> Result<(), i32> {
+                self.inner.mprotect(addr, len, prot)
             }
-            if unsafe { libc::mprotect(ptr, len, libc::PROT_READ) } != 0 {
-                unsafe { libc::_exit(3) };
+
+            fn pwrite(
+                &mut self,
+                fd: libc::c_int,
+                buf: *const u8,
+                len: usize,
+                offset: u64,
+            ) -> Result<usize, i32> {
+                if !self.probed {
+                    self.probed = true;
+                    // 1. Subprocess writing directly into the region while suspend_regions
+                    //    is actively copying it must die with SIGSEGV.
+                    let target = buf as *mut u8;
+                    let pid = unsafe { libc::fork() };
+                    assert!(pid >= 0, "fork failed");
+                    if pid == 0 {
+                        unsafe {
+                            std::ptr::write_volatile(target, 0x42);
+                            libc::_exit(0);
+                        }
+                    }
+                    let mut status: libc::c_int = 0;
+                    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+                    assert!(
+                        libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSEGV,
+                        "expected SIGSEGV from write during copy, got status={status:#x}"
+                    );
+
+                    // 2. Syscall (read) writing into the protected region returns -1 / EFAULT.
+                    let mut fds = [0i32; 2];
+                    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+                    let byte = [0xABu8];
+                    assert_eq!(unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) }, 1);
+                    let rc = unsafe { libc::read(fds[0], target.cast(), 1) };
+                    let err = io::Error::last_os_error().raw_os_error();
+                    unsafe {
+                        libc::close(fds[0]);
+                        libc::close(fds[1]);
+                    }
+                    assert_eq!(rc, -1);
+                    assert_eq!(err, Some(libc::EFAULT));
+                }
+                self.inner.pwrite(fd, buf, len, offset)
             }
-            unsafe {
-                std::ptr::write_volatile(ptr.cast::<u8>(), 0x42);
-                libc::_exit(0);
+
+            fn fdatasync(&mut self, fd: libc::c_int) -> Result<(), i32> {
+                self.inner.fdatasync(fd)
+            }
+
+            fn mmap_fixed(
+                &mut self,
+                addr: *mut u8,
+                len: usize,
+                fd: libc::c_int,
+                offset: u64,
+            ) -> Result<(), i32> {
+                self.inner.mmap_fixed(addr, len, fd, offset)
+            }
+
+            fn madvise_mergeable(&mut self, addr: *mut u8, len: usize) -> Result<(), i32> {
+                self.inner.madvise_mergeable(addr, len)
             }
         }
-        let mut status: libc::c_int = 0;
-        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-        assert!(
-            libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSEGV,
-            "expected SIGSEGV from write to PROT_READ memory, got status={status:#x}"
-        );
 
-        // 2. Syscall (read) writing into PROT_READ memory returns -1 / EFAULT.
-        let mut fds = [0i32; 2];
-        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
-        let byte = [0xABu8];
-        assert_eq!(unsafe { libc::write(fds[1], byte.as_ptr().cast(), 1) }, 1);
-        let region = AnonRegion::new(len);
-        assert_eq!(
-            unsafe { libc::mprotect(region.ptr.cast(), len, libc::PROT_READ) },
-            0
-        );
-        let rc = unsafe { libc::read(fds[0], region.ptr.cast(), 1) };
-        let err = io::Error::last_os_error().raw_os_error();
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
-        assert_eq!(rc, -1);
-        assert_eq!(err, Some(libc::EFAULT));
+        let _guard = gate_test_lock();
+        let owner = devices::virtio::ram_gate::claim().expect("claim gate");
+        let len = 4 * PAGE_BYTES;
+        let mut region = AnonRegion::new(len);
+        region.as_mut_slice().fill(0x55);
+        let span = [RegionSpan {
+            addr: region.ptr,
+            len,
+            file_offset: 0,
+        }];
+        let mut backing = [RamBacking::AsBuilt];
+        let mut image_id = None;
+        let mut power = Power::Running;
+        let mut ops = ProbeDuringCopyOps {
+            inner: OsMemOps,
+            probed: false,
+        };
+
+        suspend_regions(
+            &mut ops,
+            &span,
+            &mut backing,
+            &mut image_id,
+            &mut power,
+            &owner,
+            false,
+            make_unlinked_image(len as u64),
+            Duration::from_secs(5),
+            || Ok(()),
+            || Ok(()),
+        )
+        .expect("suspend succeeds after negative-control probes");
+        assert!(ops.probed, "pwrite negative-control probe must have run");
     }
 
     // -------------------------------------------------------------------------
-    // After TWO suspend cycles: free page reporting + balloon pulse release
-    // memory, untouched pages keep contents, pmem window unchanged (§6).
+    // After TWO suspend cycles: real Balloon device free page reporting (FRQ)
+    // and active inflate pulse (IFQ) release memory through is_private_anonymous,
+    // untouched pages keep contents, and pmem window is unchanged (§6).
     // -------------------------------------------------------------------------
 
     #[test]
     fn after_two_suspend_cycles_balloon_and_reporting_release_memory_and_pmem_unchanged() {
+        use devices::legacy::DummyIrqChip;
+        use devices::virtio::balloon::Balloon;
+        use devices::virtio::{DeviceQueue, InterruptTransport, Queue, VirtioDevice};
+        use polly::event_manager::EventManager;
+        use std::sync::Mutex;
+        use utils::eventfd::{EFD_NONBLOCK, EventFd};
+        use vm_memory::Bytes;
+
+        fn make_queue(desc: u64, avail: u64, used: u64) -> Queue {
+            let mut q = Queue::new(256);
+            q.size = 256;
+            q.desc_table = GuestAddress(desc);
+            q.avail_ring = GuestAddress(avail);
+            q.used_ring = GuestAddress(used);
+            q.ready = true;
+            q
+        }
+
+        fn push_desc(
+            mem: &GuestMemoryMmap,
+            desc_base: u64,
+            avail_base: u64,
+            slot: u16,
+            addr: u64,
+            len: u32,
+            flags: u16,
+        ) {
+            let d = desc_base + u64::from(slot) * 16;
+            mem.write_obj(addr, GuestAddress(d)).unwrap();
+            mem.write_obj(len, GuestAddress(d + 8)).unwrap();
+            mem.write_obj(flags, GuestAddress(d + 12)).unwrap();
+            mem.write_obj(0u16, GuestAddress(d + 14)).unwrap();
+            mem.write_obj(slot, GuestAddress(avail_base + 4 + u64::from(slot) * 2))
+                .unwrap();
+            mem.write_obj(slot + 1, GuestAddress(avail_base + 2))
+                .unwrap();
+        }
+
+        fn drain_events(mgr: &mut EventManager) {
+            let dl = Instant::now() + Duration::from_secs(5);
+            while mgr.run_with_timeout(50).unwrap() == 0 {
+                assert!(Instant::now() < dl, "balloon event was not processed");
+            }
+            while mgr.run_with_timeout(0).unwrap() > 0 {}
+        }
+
         let _guard = gate_test_lock();
         let owner = devices::virtio::ram_gate::claim().expect("claim gate");
         let page = host_page_size();
-        let ram_len = 256 * page; // 1 MiB guest RAM
+        // 2 MiB guest RAM:
+        //   pages   0..64  (0x00000..0x40000): virtqueues + IFQ PFN buffer
+        //   pages  64..128 (0x40000..0x80000): released via real FRQ (free page reporting)
+        //   pages 128..192 (0x80000..0xC0000): released via real IFQ (#4 active balloon)
+        //   pages 192..256 (0xC0000..0x100000): CoW-dirtied after cycle 2, untouched by balloon
+        //   pages 256..320 (0x100000..0x140000): clean after cycle 2, untouched by balloon
+        let ram_len = 512 * page;
 
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), ram_len)]).unwrap();
         let region = mem.iter().next().unwrap();
@@ -1680,9 +2000,43 @@ mod tests {
         assert_ne!(pmem_ptr, libc::MAP_FAILED);
         let pmem_slice = unsafe { std::slice::from_raw_parts(pmem_ptr.cast::<u8>(), 16 * page) };
 
-        // Populate guest RAM with distinct per-page patterns.
+        // Activate a real Balloon device with #4 resize enabled BEFORE suspend cycles,
+        // holding a clone of the GuestMemoryMmap across both remaps.
+        let mut balloon_dev = Balloon::new().unwrap();
+        balloon_dev.enable_resize();
+        let balloon = Arc::new(Mutex::new(balloon_dev));
+        let mut event_mgr = EventManager::new().unwrap();
+        event_mgr.add_subscriber(balloon.clone()).unwrap();
+        let events: Vec<Arc<EventFd>> = (0..5)
+            .map(|_| Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()))
+            .collect();
+        // Queue ring addresses in pages 0..32:
+        const IFQ_DESC: u64 = 0x1000;
+        const IFQ_AVAIL: u64 = 0x2000;
+        const IFQ_USED: u64 = 0x3000;
+        const FRQ_DESC: u64 = 0x5000;
+        const FRQ_AVAIL: u64 = 0x6000;
+        const FRQ_USED: u64 = 0x7000;
+        const PFN_BUF: u64 = 0x10000;
+        let queues = vec![
+            DeviceQueue::new(make_queue(IFQ_DESC, IFQ_AVAIL, IFQ_USED), events[0].clone()),
+            DeviceQueue::new(Queue::new(256), events[1].clone()),
+            DeviceQueue::new(Queue::new(256), events[2].clone()),
+            DeviceQueue::new(Queue::new(256), events[3].clone()),
+            DeviceQueue::new(make_queue(FRQ_DESC, FRQ_AVAIL, FRQ_USED), events[4].clone()),
+        ];
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "balloon-suspend".into()).unwrap();
+        balloon
+            .lock()
+            .unwrap()
+            .activate(mem.clone(), interrupt, queues)
+            .unwrap();
+        drain_events(&mut event_mgr);
+
+        // Populate data pages 64..512 with distinct per-page patterns.
         let ram_mut = unsafe { std::slice::from_raw_parts_mut(ram_ptr, ram_len) };
-        for p in 0..256 {
+        for p in 64..512 {
             ram_mut[p * page..(p + 1) * page].fill(((p % 251) + 1) as u8);
         }
 
@@ -1696,7 +2050,7 @@ mod tests {
         let mut power = Power::Running;
         let mut ops = OsMemOps;
 
-        // Suspend cycle 1 -> wake -> mutate pages 0..128 -> Suspend cycle 2 -> wake.
+        // Suspend cycle 1 -> wake -> mutate pages 64..256 -> Suspend cycle 2 -> wake.
         let mut last_img_dup = None;
         for cycle in 1..=2 {
             let img = make_unlinked_image(ram_len as u64);
@@ -1716,7 +2070,6 @@ mod tests {
             )
             .expect("suspend cycle succeeds");
             assert_eq!(power, Power::Suspended);
-            // Match supervisor behavior: drop clean file cache of the suspend image.
             assert_eq!(
                 unsafe { libc::posix_fadvise(dup.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) },
                 0
@@ -1724,64 +2077,95 @@ mod tests {
             last_img_dup = Some(dup);
             power = Power::Running;
             if cycle == 1 {
-                // Dirty pages 0..128 via CoW so cycle 2 captures updated private pages.
                 let slice = unsafe { std::slice::from_raw_parts_mut(ram_ptr, ram_len) };
-                for p in 0..128 {
+                for p in 64..256 {
                     slice[p * page..(p + 1) * page].fill(((p % 239) + 10) as u8);
                 }
             }
         }
         drop(last_img_dup);
 
-        // Dirty pages 0..192 after cycle 2 so they are resident private CoW pages.
+        // Dirty pages 64..256 after cycle 2 so they are resident private CoW pages.
         let slice = unsafe { std::slice::from_raw_parts_mut(ram_ptr, ram_len) };
-        for p in 0..192 {
+        for p in 64..256 {
             slice[p * page..(p + 1) * page].fill(((p % 233) + 20) as u8);
         }
-        // Snapshot untouched pages 192..256.
-        let untouched_expected = slice[192 * page..256 * page].to_vec();
+        let untouched_expected = slice[256 * page..320 * page].to_vec();
 
-        // Confirm validate_ram_regions still accepts the remapped GuestMemoryMmap
-        // (matching the amended #4 predicate).
+        // Confirm validate_ram_regions still accepts the remapped GuestMemoryMmap.
         assert!(validate_ram_regions(&mem).is_ok());
 
-        // Release pages 0..64 (free page reporting) and 64..128 (balloon pulse) via MADV_DONTNEED.
+        // Pre-write both FRQ and IFQ descriptors (and touch used ring pages) before
+        // snapshotting `before_dirty`, so virtqueue ring CoW faults do not offset the
+        // 128-page drop measurement.
+        const VIRTQ_DESC_F_WRITE: u16 = 2;
+        push_desc(
+            &mem,
+            FRQ_DESC,
+            FRQ_AVAIL,
+            0,
+            (64 * page) as u64,
+            (64 * page) as u32,
+            VIRTQ_DESC_F_WRITE,
+        );
+        mem.write_obj(0u16, GuestAddress(FRQ_USED + 2)).unwrap();
+
+        let pfns_per_host_page = page / PAGE_BYTES;
+        let ifq_pfns: Vec<u32> = ((128 * pfns_per_host_page)..(192 * pfns_per_host_page))
+            .map(|p| p as u32)
+            .collect();
+        let ifq_bytes: Vec<u8> = ifq_pfns.iter().flat_map(|p| p.to_le_bytes()).collect();
+        mem.write_slice(&ifq_bytes, GuestAddress(PFN_BUF)).unwrap();
+        push_desc(
+            &mem,
+            IFQ_DESC,
+            IFQ_AVAIL,
+            0,
+            PFN_BUF,
+            ifq_bytes.len() as u32,
+            0,
+        );
+        mem.write_obj(0u16, GuestAddress(IFQ_USED + 2)).unwrap();
+
         let before_dirty = vma_private_dirty_kib(ram_ptr);
         assert!(
             before_dirty >= 192 * (page as u64 / 1024),
             "expected >= 192 private dirty pages before release, got {before_dirty} KiB"
         );
-        assert_eq!(
-            unsafe { libc::madvise(ram_ptr.cast(), 64 * page, libc::MADV_DONTNEED) },
-            0
-        );
-        assert_eq!(
-            unsafe {
-                libc::madvise(
-                    ram_ptr.add(64 * page).cast(),
-                    64 * page,
-                    libc::MADV_DONTNEED,
-                )
-            },
-            0
-        );
+
+        // 1. Free page reporting via real Balloon FRQ (pages 64..128).
+        events[4].write(1).unwrap();
+        drain_events(&mut event_mgr);
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(FRQ_USED + 2)).unwrap(), 1);
+
+        // 2. Active balloon inflate pulse via real Balloon IFQ (pages 128..192).
+        events[0].write(1).unwrap();
+        drain_events(&mut event_mgr);
+        assert_eq!(mem.read_obj::<u16>(GuestAddress(IFQ_USED + 2)).unwrap(), 1);
+
+        let st = balloon.lock().unwrap().state();
+        assert_eq!(st.advised_pages, ifq_pfns.len() as u64);
+        assert_eq!(st.rejected_pfns, 0);
+        assert_eq!(st.rejected_chains, 0);
+
         let after_dirty = vma_private_dirty_kib(ram_ptr);
         assert!(
             before_dirty - after_dirty >= 128 * (page as u64 / 1024),
-            "MADV_DONTNEED after two suspend cycles must release >= 128 private pages: before={before_dirty} KiB after={after_dirty} KiB"
+            "real Balloon FRQ + IFQ after two suspend cycles must release >= 128 private pages: before={before_dirty} KiB after={after_dirty} KiB"
         );
-        // Released CoW pages revert to cycle-2 image content (proving private copies were dropped).
-        for p in 0..128 {
+        // Released CoW pages revert to cycle-2 image content.
+        for p in 64..192 {
             let img2_byte = ((p % 239) + 10) as u8;
             assert!(
                 slice[p * page..(p + 1) * page]
                     .iter()
-                    .all(|&b| b == img2_byte)
+                    .all(|&b| b == img2_byte),
+                "released page {p} must revert to cycle-2 image byte"
             );
         }
 
-        // Untouched pages (128..192 CoW'd and 192..256 clean) keep exact contents.
-        for p in 128..192 {
+        // Untouched pages (192..256 CoW'd and 256..320 clean) keep exact contents.
+        for p in 192..256 {
             let expected_byte = ((p % 233) + 20) as u8;
             assert!(
                 slice[p * page..(p + 1) * page]
@@ -1790,7 +2174,7 @@ mod tests {
             );
         }
         assert_eq!(
-            &slice[192 * page..256 * page],
+            &slice[256 * page..320 * page],
             untouched_expected.as_slice()
         );
 

@@ -474,6 +474,18 @@ impl Vmm {
         budget: Duration,
         reply: Sender<std::result::Result<suspend::SuspendReport, suspend::SuspendError>>,
     ) {
+        let mut ops = suspend::OsMemOps;
+        self.handle_suspend_with_ops(&mut ops, image, budget, reply);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    fn handle_suspend_with_ops<Ops: suspend::MemOps>(
+        &mut self,
+        ops: &mut Ops,
+        image: std::fs::File,
+        budget: Duration,
+        reply: Sender<std::result::Result<suspend::SuspendReport, suspend::SuspendError>>,
+    ) {
         use vm_memory::GuestMemoryBackend;
 
         let Some(owner) = self.ram_owner.take() else {
@@ -490,17 +502,18 @@ impl Vmm {
             });
             offset = offset.saturating_add(region.size() as u64);
         }
-        let mut ops = suspend::OsMemOps;
-        // Split borrows cleanly via raw pointers to self for pause/resume callbacks.
-        // SAFETY: pause_vcpus and resume_vcpus only touch vcpus_handles, vm, paused_clock, vcpu_run_state;
-        // they never touch power, ram_owner, ram_backing, or image_id.
-        let vmm_ptr: *mut Vmm = self;
         let mut power = self.power;
         let mut backing = std::mem::take(&mut self.ram_backing);
         let mut image_id = self.image_id;
         let mergeable_ram = self.mergeable_ram;
+        // Take the raw pointer only after every direct read/write through `self`
+        // so no later `&mut self` access invalidates it before the callbacks run.
+        // SAFETY: pause() and resume() only touch vcpus_handles, vm, paused_clock,
+        // and vcpu_run_state; they never touch power, ram_owner, ram_backing, or
+        // image_id, and no other reference to `self` is live during this call.
+        let vmm_ptr: *mut Vmm = self;
         let res = suspend::suspend_regions(
-            &mut ops,
+            ops,
             &regions,
             &mut backing,
             &mut image_id,
@@ -517,10 +530,16 @@ impl Vmm {
         self.image_id = image_id;
         let terminal = matches!(res, Err(suspend::SuspendError::Stuck(_)));
         if terminal {
-            // Keep gate closed on terminal failure by leaking the Owner before _exit.
+            // Keep the RAM gate closed on terminal failure by leaking `owner` and
+            // exiting directly with `libc::_exit`. Calling `self.stop()` would run
+            // exit observers such as `Console::on_vmm_exit`, which join gated
+            // device worker threads and deadlock forever on the closed gate.
             std::mem::forget(owner);
             let _ = reply.send(res);
-            self.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
+            error!("suspend-in-place entered terminal state; exiting immediately");
+            unsafe {
+                libc::_exit(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
+            }
         }
         self.ram_owner = Some(owner);
         let _ = reply.send(res);
@@ -747,22 +766,22 @@ impl Subscriber for Vmm {
                             target_arch = "x86_64",
                             not(feature = "tee")
                         ))]
-                        if !self.power.can_legacy_pause() {
-                            error!("vm Pause refused in state {:?}", self.power);
-                            continue;
+                        {
+                            let retrying_pause = self.power == suspend::Power::LegacyPaused
+                                && self.vcpu_run_state == VcpuRunState::Transitioning;
+                            if !self.power.can_legacy_pause() && !retrying_pause {
+                                error!("vm Pause refused in state {:?}", self.power);
+                                continue;
+                            }
+                            // Record LegacyPaused before calling pause() so a subsequent
+                            // Resume (or Pause retry) still recovers a late-parking vCPU
+                            // if pause() times out.
+                            self.power = suspend::Power::LegacyPaused;
                         }
                         if let Err(e) = self.pause() {
                             error!("vm Pause failed: {e}");
                             #[cfg(target_os = "linux")]
                             return;
-                        }
-                        #[cfg(all(
-                            target_os = "linux",
-                            target_arch = "x86_64",
-                            not(feature = "tee")
-                        ))]
-                        {
-                            self.power = suspend::Power::LegacyPaused;
                         }
                     }
                     VmCtl::Resume => {
@@ -854,5 +873,407 @@ impl Subscriber for Vmm {
             self.vm_ctl_rx.as_raw_fd() as u64,
         ));
         list
+    }
+}
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(feature = "tee")
+))]
+mod suspend_vmm_tests {
+    use super::*;
+    use crate::vmm::device_manager::irq::IrqAllocator;
+    use crate::vmm::linux::vstate::{KvmContext, VcpuEvent, VcpuHandle, Vm};
+    use arch::{IRQ_BASE, IRQ_MAX, MMIO_MEM_START};
+    use crossbeam_channel::{bounded, unbounded};
+    use std::fs::File;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use utils::eventfd::EFD_NONBLOCK;
+    use utils::pollable_channel::pollable_channel;
+    use vm_memory::GuestAddress;
+
+    fn make_unlinked_image(size: u64) -> File {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "libkrun-vmm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        f.set_len(size).unwrap();
+        f
+    }
+
+    fn fstat_id(f: &File) -> (u64, u64) {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(f.as_raw_fd(), &mut st) }, 0);
+        (st.st_dev, st.st_ino)
+    }
+
+    struct FakeVcpuControl {
+        pause_count: Arc<std::sync::atomic::AtomicUsize>,
+        resume_count: Arc<std::sync::atomic::AtomicUsize>,
+        block_first_pause: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    fn build_test_vmm(
+        ram_len: usize,
+        ram_owner: Option<devices::virtio::ram_gate::Owner>,
+        block_first_pause_init: bool,
+    ) -> (Vmm, FakeVcpuControl) {
+        let kvm = KvmContext::new().expect("KVM context");
+        let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), ram_len)]).unwrap();
+        let mut vm = Vm::new(kvm.fd()).expect("KVM vm");
+        vm.memory_init(&gm, kvm.max_memslots()).unwrap();
+        let arch_memory_info = ArchMemoryInfo::default();
+        let (event_tx, event_rx) = unbounded::<VcpuEvent>();
+        let (_resp_tx, resp_rx) = unbounded();
+        let pause_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resume_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let block_first_pause = Arc::new((Mutex::new(block_first_pause_init), Condvar::new()));
+
+        let pc = Arc::clone(&pause_count);
+        let rc = Arc::clone(&resume_count);
+        let bp = Arc::clone(&block_first_pause);
+        let vcpu_thread = thread::spawn(move || {
+            while let Ok(ev) = event_rx.recv() {
+                match ev {
+                    VcpuEvent::Pause(reply) => {
+                        let (lock, cv) = &*bp;
+                        let mut blocked = lock.lock().unwrap();
+                        while *blocked {
+                            blocked = cv.wait(blocked).unwrap();
+                        }
+                        drop(blocked);
+                        pc.fetch_add(1, Ordering::SeqCst);
+                        let _ = reply.send(Ok(None));
+                    }
+                    VcpuEvent::Resume(reply) => {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        });
+        let handle = VcpuHandle::new(event_tx, resp_rx, vcpu_thread);
+        let (vm_ctl_tx, vm_ctl_rx) = pollable_channel().unwrap();
+        let mut mmio_base = MMIO_MEM_START;
+        let vmm = Vmm {
+            shm_manager: ShmManager::new(&arch_memory_info),
+            guest_memory: gm,
+            arch_memory_info,
+            kernel_cmdline: KernelCmdline::new(0x1000),
+            vcpus_handles: vec![handle],
+            exit_evt: EventFd::new(EFD_NONBLOCK).unwrap(),
+            reset_evt: EventFd::new(EFD_NONBLOCK).unwrap(),
+            reset_exit_code: None,
+            vm,
+            exit_observers: Vec::new(),
+            exit_code: Arc::new(AtomicI32::new(i32::MAX)),
+            mmio_device_manager: MMIODeviceManager::new(
+                &mut mmio_base,
+                IrqAllocator::new(IRQ_BASE, IRQ_MAX, &[]),
+            ),
+            pci_device_manager: None,
+            vm_ctl_tx,
+            vm_ctl_rx,
+            vcpu_run_state: VcpuRunState::Running,
+            paused_clock: None,
+            power: suspend::Power::Running,
+            ram_owner,
+            ram_backing: vec![suspend::RamBacking::AsBuilt],
+            image_id: None,
+            mergeable_ram: false,
+        };
+        (
+            vmm,
+            FakeVcpuControl {
+                pause_count,
+                resume_count,
+                block_first_pause,
+            },
+        )
+    }
+
+    fn process_ctl_once(vmm: &Arc<Mutex<Vmm>>, mgr: &mut EventManager) {
+        let _ = vmm;
+        let dl = Instant::now() + Duration::from_secs(3);
+        while mgr.run_with_timeout(50).unwrap() == 0 {
+            assert!(Instant::now() < dl, "vm_ctl event not processed");
+        }
+        while mgr.run_with_timeout(0).unwrap() > 0 {}
+    }
+
+    #[test]
+    fn vmm_ctl_suspend_wake_image_id_and_power_guards() {
+        let _guard = suspend::gate_test_lock();
+        let owner = devices::virtio::ram_gate::claim().expect("claim gate");
+        let ram_len = 8 * 4096;
+        let (vmm, ctrl) = build_test_vmm(ram_len, Some(owner), false);
+        let ctl = vmm.vm_ctl_sender();
+        let vmm = Arc::new(Mutex::new(vmm));
+        let mut mgr = EventManager::new().unwrap();
+        mgr.add_subscriber(vmm.clone()).unwrap();
+
+        // 1. Suspend via VmCtl::Suspend -> Suspended, image_id recorded, backing updated.
+        let img1 = make_unlinked_image(ram_len as u64);
+        let img1_dup = img1.try_clone().unwrap();
+        let img1_id = fstat_id(&img1);
+        let (tx, rx) = bounded(1);
+        ctl.send(VmCtl::Suspend {
+            image: img1,
+            budget: Duration::from_secs(5),
+            reply: tx,
+        })
+        .unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        let rep = rx.recv().unwrap().expect("first suspend succeeds");
+        assert_eq!(rep.ram_bytes, ram_len as u64);
+        {
+            let guard = vmm.lock().unwrap();
+            assert_eq!(guard.power, suspend::Power::Suspended);
+            assert_eq!(guard.image_id, Some(img1_id));
+            assert_eq!(guard.ram_backing, vec![suspend::RamBacking::Image]);
+        }
+        assert_eq!(ctrl.pause_count.load(Ordering::SeqCst), 1);
+
+        // 2. While Suspended: Pause, Resume, and second Suspend are all refused.
+        let (tx2, rx2) = bounded(1);
+        ctl.send(VmCtl::Pause).unwrap();
+        ctl.send(VmCtl::Resume).unwrap();
+        ctl.send(VmCtl::Suspend {
+            image: make_unlinked_image(ram_len as u64),
+            budget: Duration::from_secs(5),
+            reply: tx2,
+        })
+        .unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        assert_eq!(rx2.recv().unwrap(), Err(suspend::SuspendError::NotRunning));
+        assert_eq!(vmm.lock().unwrap().power, suspend::Power::Suspended);
+        assert_eq!(ctrl.resume_count.load(Ordering::SeqCst), 0);
+
+        // 3. Wake -> Running, vCPU resumed. Second Wake while Running is idempotent Ok(()).
+        let (wtx, wrx) = bounded(1);
+        ctl.send(VmCtl::Wake { reply: wtx }).unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        assert_eq!(wrx.recv().unwrap(), Ok(()));
+        assert_eq!(vmm.lock().unwrap().power, suspend::Power::Running);
+        assert_eq!(ctrl.resume_count.load(Ordering::SeqCst), 1);
+
+        let (wtx2, wrx2) = bounded(1);
+        ctl.send(VmCtl::Wake { reply: wtx2 }).unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        assert_eq!(wrx2.recv().unwrap(), Ok(()));
+        assert_eq!(ctrl.resume_count.load(Ordering::SeqCst), 1);
+
+        // 4. Reusing img1's inode via dup is refused by image_id check.
+        let (dup_tx, dup_rx) = bounded(1);
+        ctl.send(VmCtl::Suspend {
+            image: img1_dup,
+            budget: Duration::from_secs(5),
+            reply: dup_tx,
+        })
+        .unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        assert!(matches!(
+            dup_rx.recv().unwrap(),
+            Err(suspend::SuspendError::Image(_))
+        ));
+        assert_eq!(vmm.lock().unwrap().power, suspend::Power::Running);
+
+        // 5. Legacy Pause -> Suspend and Wake refused -> Legacy Resume -> Running.
+        ctl.send(VmCtl::Pause).unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        assert_eq!(vmm.lock().unwrap().power, suspend::Power::LegacyPaused);
+
+        let (stx, srx) = bounded(1);
+        let (wtx3, wrx3) = bounded(1);
+        ctl.send(VmCtl::Suspend {
+            image: make_unlinked_image(ram_len as u64),
+            budget: Duration::from_secs(5),
+            reply: stx,
+        })
+        .unwrap();
+        ctl.send(VmCtl::Wake { reply: wtx3 }).unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        assert_eq!(srx.recv().unwrap(), Err(suspend::SuspendError::NotRunning));
+        assert_eq!(wrx3.recv().unwrap(), Err(suspend::SuspendError::NotRunning));
+        assert_eq!(vmm.lock().unwrap().power, suspend::Power::LegacyPaused);
+
+        ctl.send(VmCtl::Resume).unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        assert_eq!(vmm.lock().unwrap().power, suspend::Power::Running);
+    }
+
+    #[test]
+    fn vmm_ctl_timed_out_pause_recovered_by_resume() {
+        // suspendable is OFF (ram_owner: None): timed-out Pause must still be
+        // recoverable by a subsequent Resume (preserving upstream retry behavior).
+        let ram_len = 4 * 4096;
+        let (vmm, ctrl) = build_test_vmm(ram_len, None, true);
+        let ctl = vmm.vm_ctl_sender();
+        let vmm = Arc::new(Mutex::new(vmm));
+        let mut mgr = EventManager::new().unwrap();
+        mgr.add_subscriber(vmm.clone()).unwrap();
+
+        ctl.send(VmCtl::Pause).unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        {
+            let guard = vmm.lock().unwrap();
+            assert_eq!(guard.power, suspend::Power::LegacyPaused);
+            assert!(guard.vcpu_run_state == VcpuRunState::Transitioning);
+        }
+
+        // Unblock the vCPU so it completes the late pause and handles the follow-up Resume.
+        {
+            let (lock, cv) = &*ctrl.block_first_pause;
+            *lock.lock().unwrap() = false;
+            cv.notify_all();
+        }
+        ctl.send(VmCtl::Resume).unwrap();
+        process_ctl_once(&vmm, &mut mgr);
+        {
+            let guard = vmm.lock().unwrap();
+            assert_eq!(guard.power, suspend::Power::Running);
+            assert!(guard.vcpu_run_state == VcpuRunState::Running);
+        }
+        assert_eq!(ctrl.resume_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn vmm_handle_suspend_terminal_exits_without_deadlocking_exit_observer() {
+        struct GateBlockingObserver;
+        impl VmmExitObserver for GateBlockingObserver {
+            fn on_vmm_exit(&mut self) {
+                // Simulates Console::on_vmm_exit -> port.shutdown() -> join() on a
+                // console worker blocked in ram_gate::enter().
+                let _pass = devices::virtio::ram_gate::enter();
+            }
+        }
+
+        struct FailMmapOps(suspend::OsMemOps);
+        impl suspend::MemOps for FailMmapOps {
+            fn mprotect(
+                &mut self,
+                addr: *mut u8,
+                len: usize,
+                prot: libc::c_int,
+            ) -> std::result::Result<(), i32> {
+                self.0.mprotect(addr, len, prot)
+            }
+            fn pwrite(
+                &mut self,
+                fd: libc::c_int,
+                buf: *const u8,
+                len: usize,
+                offset: u64,
+            ) -> std::result::Result<usize, i32> {
+                self.0.pwrite(fd, buf, len, offset)
+            }
+            fn fdatasync(&mut self, fd: libc::c_int) -> std::result::Result<(), i32> {
+                self.0.fdatasync(fd)
+            }
+            fn mmap_fixed(
+                &mut self,
+                _addr: *mut u8,
+                _len: usize,
+                _fd: libc::c_int,
+                _offset: u64,
+            ) -> std::result::Result<(), i32> {
+                Err(libc::ENOMEM)
+            }
+            fn madvise_mergeable(
+                &mut self,
+                addr: *mut u8,
+                len: usize,
+            ) -> std::result::Result<(), i32> {
+                self.0.madvise_mergeable(addr, len)
+            }
+        }
+
+        let _guard = suspend::gate_test_lock();
+        let mut pipe_fds = [0i32; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            unsafe { libc::close(pipe_fds[0]) };
+            let owner = devices::virtio::ram_gate::claim().expect("child claim gate");
+            let ram_len = 4 * 4096;
+            let (mut vmm, _ctrl) = build_test_vmm(ram_len, Some(owner), false);
+            vmm.exit_observers
+                .push(Arc::new(Mutex::new(GateBlockingObserver)));
+            let (tx, rx) = bounded(1);
+            let write_fd = pipe_fds[1];
+            // Wait for Stuck on the reply channel and write 'S' to the parent pipe
+            // before or as the child calls _exit.
+            let watcher = thread::spawn(move || {
+                if let Ok(Err(suspend::SuspendError::Stuck(_))) = rx.recv() {
+                    let b = *b"S";
+                    unsafe {
+                        libc::write(write_fd, b.as_ptr().cast(), 1);
+                    }
+                }
+            });
+            let img = make_unlinked_image(ram_len as u64);
+            let mut ops = FailMmapOps(suspend::OsMemOps);
+            vmm.handle_suspend_with_ops(&mut ops, img, Duration::from_secs(5), tx);
+            let _ = watcher.join();
+            unsafe { libc::_exit(99) };
+        }
+
+        unsafe { libc::close(pipe_fds[1]) };
+        let mut pipe_r = unsafe { File::from_raw_fd(pipe_fds[0]) };
+
+        // Child must exit promptly with FC_EXIT_CODE_GENERIC_ERROR instead of
+        // deadlocking inside GateBlockingObserver::on_vmm_exit().
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut status: libc::c_int = 0;
+        let exited = loop {
+            let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if r == pid {
+                break true;
+            }
+            assert_eq!(r, 0, "waitpid error");
+            if Instant::now() >= dl {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                unsafe { libc::waitpid(pid, &mut status, 0) };
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            exited,
+            "terminal handle_suspend deadlocked on exit observer"
+        );
+        assert!(
+            libc::WIFEXITED(status)
+                && libc::WEXITSTATUS(status) == i32::from(FC_EXIT_CODE_GENERIC_ERROR),
+            "expected exit code {}, got status={status:#x}",
+            FC_EXIT_CODE_GENERIC_ERROR
+        );
+        let mut buf = Vec::new();
+        let _ = pipe_r.read_to_end(&mut buf);
+        // Best-effort reply was queued before _exit (watcher may or may not beat _exit).
+        assert!(buf.is_empty() || buf == b"S");
     }
 }
