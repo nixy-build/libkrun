@@ -62,6 +62,8 @@ pub struct VmmBuilder<'vmm> {
     transparent_huge_pages: bool,
     #[cfg(target_os = "linux")]
     mergeable_ram: bool,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    suspendable: bool,
     acpi: bool,
     smbios_oem_strings: Vec<String>,
     shutdown_support: bool,
@@ -223,6 +225,14 @@ impl<'vmm> VmmBuilder<'vmm> {
         self
     }
 
+    /// Enable suspend-in-place via [`VmmHandle::suspend_to`] and [`VmmHandle::wake`].
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn suspendable(&mut self, enabled: bool) -> &mut Self {
+        self.suspendable = enabled;
+        self
+    }
+
     /// Ask for transparent huge pages for guest memory.
     ///
     /// Advises `MADV_HUGEPAGE` on guest memory, so a host with THP set to
@@ -293,6 +303,8 @@ enum VmmInner {
         shutdown_efd: Option<EventFd>,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         pause_supported: bool,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        suspend_supported: bool,
     },
     #[cfg(feature = "aws-nitro")]
     Nitro(aws_nitro::enclave::NitroEnclave),
@@ -338,6 +350,8 @@ pub struct VmmHandle {
     vm_ctl_tx: PollableChannelSender<VmCtl>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pause_supported: bool,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    suspend_supported: bool,
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     shutdown_efd: Option<EventFd>,
 }
@@ -350,6 +364,8 @@ impl Clone for VmmHandle {
             vm_ctl_tx: self.vm_ctl_tx.clone(),
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             pause_supported: self.pause_supported,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            suspend_supported: self.suspend_supported,
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             shutdown_efd: self
                 .shutdown_efd
@@ -454,6 +470,111 @@ impl VmmHandle {
             ))
         }
     }
+
+    /// Queue a suspend-in-place request without blocking.
+    ///
+    /// # Safety
+    /// `image` must be storage the caller created for this one call and
+    /// controls exclusively: a new inode of length zero, extended once to the
+    /// exact guest RAM size, never written, and never used before. From this
+    /// call until the last mapping of `image` is replaced (by a later
+    /// `suspend_to`) or the process exits, nobody may write to, truncate, or
+    /// map `image` writable. This requirement continues to hold after
+    /// [`Self::wake`] and when the returned [`SuspendTicket`] is dropped. The
+    /// caller may retain a duplicate descriptor only to observe the file (e.g.
+    /// `fstat`) and to give cache advice (e.g. `posix_fadvise`).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub unsafe fn suspend_to(
+        &self,
+        image: std::fs::File,
+        budget: std::time::Duration,
+    ) -> Result<SuspendTicket, VmControlError> {
+        let _connection = self.lock_connection()?;
+        if !self.suspend_supported {
+            return Err(VmControlError::unsupported(
+                "suspend_to",
+                "suspend-in-place was not enabled with VmmBuilder::suspendable(true)",
+            ));
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.vm_ctl_tx
+            .send(VmCtl::Suspend {
+                image,
+                budget,
+                reply: tx,
+            })
+            .map_err(|e| {
+                VmControlError::Internal(format!("cannot queue suspend request: {e}").into())
+            })?;
+        Ok(SuspendTicket { rx })
+    }
+
+    /// Queue a wake request for a suspended VM without blocking.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub fn wake(&self) -> Result<WakeTicket, VmControlError> {
+        let _connection = self.lock_connection()?;
+        if !self.suspend_supported {
+            return Err(VmControlError::unsupported(
+                "wake",
+                "suspend-in-place was not enabled with VmmBuilder::suspendable(true)",
+            ));
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.vm_ctl_tx
+            .send(VmCtl::Wake { reply: tx })
+            .map_err(|e| {
+                VmControlError::Internal(format!("cannot queue wake request: {e}").into())
+            })?;
+        Ok(WakeTicket { rx })
+    }
+}
+
+/// Non-blocking poll result for [`SuspendTicket`] and [`WakeTicket`].
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+#[derive(Debug)]
+pub enum Outcome<T> {
+    Pending,
+    Ready(T),
+    Gone,
+}
+
+/// Completion ticket for [`VmmHandle::suspend_to`].
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+pub struct SuspendTicket {
+    rx: crossbeam_channel::Receiver<
+        Result<crate::vmm::suspend::SuspendReport, crate::vmm::suspend::SuspendError>,
+    >,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+impl SuspendTicket {
+    pub fn try_take(
+        &self,
+    ) -> Outcome<Result<crate::vmm::suspend::SuspendReport, crate::vmm::suspend::SuspendError>>
+    {
+        match self.rx.try_recv() {
+            Ok(res) => Outcome::Ready(res),
+            Err(crossbeam_channel::TryRecvError::Empty) => Outcome::Pending,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Outcome::Gone,
+        }
+    }
+}
+
+/// Completion ticket for [`VmmHandle::wake`].
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+pub struct WakeTicket {
+    rx: crossbeam_channel::Receiver<Result<(), crate::vmm::suspend::SuspendError>>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+impl WakeTicket {
+    pub fn try_take(&self) -> Outcome<Result<(), crate::vmm::suspend::SuspendError>> {
+        match self.rx.try_recv() {
+            Ok(res) => Outcome::Ready(res),
+            Err(crossbeam_channel::TryRecvError::Empty) => Outcome::Pending,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Outcome::Gone,
+        }
+    }
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(covariant('vmm)))]
@@ -471,6 +592,8 @@ impl<'vmm> Vmm<'vmm> {
                 shutdown_efd,
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 pause_supported,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+                suspend_supported,
                 ..
             } => Ok(VmmHandle {
                 connected: self.connection.0.clone(),
@@ -478,6 +601,8 @@ impl<'vmm> Vmm<'vmm> {
                 vm_ctl_tx: vmm.lock().unwrap().vm_ctl_sender(),
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 pause_supported: *pause_supported,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+                suspend_supported: *suspend_supported,
                 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
                 shutdown_efd: shutdown_efd
                     .as_ref()
@@ -571,6 +696,8 @@ fn configuration_error(e: crate::vmm::builder::StartMicrovmError) -> Configurati
         ))]
         PciSharedMemoryNotSupported => "devices",
         NetDeviceNotConfigured => "devices",
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        SuspendConfig(_) => "suspendable",
         InitrdLoad | KernelDoesNotFit(..) | MissingMemSizeConfig => "ram_mib",
         ImageBz2Decoder(_)
         | ImageBz2Invalid
@@ -614,6 +741,14 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
                 "Nitro does not expose private anonymous guest RAM",
             ));
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        if builder_cfg.suspendable {
+            return Err(ConfigurationError::conflicting(
+                "suspendable",
+                "payload",
+                "Nitro enclaves do not support suspend-in-place",
+            ));
+        }
         let enclave = nitro_config.into_enclave(vcpus_count, ram_mib as usize)?;
         return Ok(Vmm {
             connection: ControlConnection::new(),
@@ -637,6 +772,50 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
     let device_manager = builder_cfg
         .device_manager
         .ok_or_else(|| ConfigurationError::invalid_arg("devices", "no devices are set"))?;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    if builder_cfg.suspendable {
+        if builder_cfg.split_irqchip {
+            return Err(ConfigurationError::conflicting(
+                "suspendable",
+                "split_irqchip",
+                "suspend-in-place requires an in-kernel irqchip",
+            ));
+        }
+        for req in device_manager.requirements() {
+            if req.process_shareable_memory {
+                return Err(ConfigurationError::conflicting(
+                    "suspendable",
+                    "devices",
+                    "suspend-in-place is incompatible with vhost-user devices",
+                ));
+            }
+            let has_gpu_shm = {
+                #[cfg(any(feature = "gpu", feature = "vhost-user"))]
+                {
+                    req.gpu_shm.is_some()
+                }
+                #[cfg(not(any(feature = "gpu", feature = "vhost-user")))]
+                {
+                    false
+                }
+            };
+            if req.shm_size.is_some() || has_gpu_shm {
+                return Err(ConfigurationError::conflicting(
+                    "suspendable",
+                    "devices",
+                    "suspend-in-place is incompatible with SHM regions",
+                ));
+            }
+            if !req.suspend_compatible {
+                return Err(ConfigurationError::conflicting(
+                    "suspendable",
+                    "devices",
+                    "suspend-in-place only supports blk, pmem, vsock without TSI, console, rng, and balloon devices",
+                ));
+            }
+        }
+    }
 
     let mut vm_resources = VmResources::default();
     vm_resources
@@ -708,6 +887,10 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
     {
         vm_resources.transparent_huge_pages = builder_cfg.transparent_huge_pages;
         vm_resources.mergeable_ram = builder_cfg.mergeable_ram;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    {
+        vm_resources.suspendable = builder_cfg.suspendable;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = builder_cfg.transparent_huge_pages;
@@ -791,6 +974,8 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             pause_supported: !cfg!(any(feature = "amd-sev", feature = "tdx"))
                 && !builder_cfg.split_irqchip,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            suspend_supported: builder_cfg.suspendable,
         },
         _lifetime: PhantomData,
     })
@@ -886,6 +1071,8 @@ mod tests {
             vm_ctl_tx: utils::pollable_channel::pollable_channel().unwrap().0,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             pause_supported: true,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            suspend_supported: false,
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             shutdown_efd: None,
         };
@@ -928,5 +1115,70 @@ mod tests {
             err.to_string().contains("DuplicatedGpuRegion"),
             "unexpected error: {err}"
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn suspendable_opt_in_refusals() {
+        use crate::api::{FsDevice, MmioDeviceManager, TsiFlags, VsockDevice};
+
+        let mut builder = VmmBuilder::new();
+        assert!(!builder.suspendable);
+        assert!(builder.suspendable(true).suspendable);
+        assert!(!builder.suspendable(false).suspendable);
+
+        // 1. Split irqchip refused.
+        let mut b = VmmBuilder::new();
+        b.vcpus(1)
+            .unwrap()
+            .ram_mib(1)
+            .unwrap()
+            .payload(Payload::load_firmware(Path::new("unused"), "").unwrap())
+            .devices(MmioDeviceManager::new())
+            .split_irqchip(true)
+            .unwrap()
+            .suspendable(true);
+        assert!(matches!(b.build(), Err(ConfigurationError::Conflicting(_))));
+
+        // 2. Disallowed device (virtio-fs) refused.
+        let mut devs = MmioDeviceManager::new();
+        devs.add(FsDevice::new("root", Path::new("/tmp")).unwrap());
+        let mut b = VmmBuilder::new();
+        b.vcpus(1)
+            .unwrap()
+            .ram_mib(1)
+            .unwrap()
+            .payload(Payload::load_firmware(Path::new("unused"), "").unwrap())
+            .devices(devs)
+            .suspendable(true);
+        assert!(matches!(b.build(), Err(ConfigurationError::Conflicting(_))));
+
+        // 3. Vsock with TSI enabled refused.
+        let mut devs = MmioDeviceManager::new();
+        devs.add(VsockDevice::new(3, TsiFlags::HIJACK_INET).unwrap());
+        let mut b = VmmBuilder::new();
+        b.vcpus(1)
+            .unwrap()
+            .ram_mib(1)
+            .unwrap()
+            .payload(Payload::load_firmware(Path::new("unused"), "").unwrap())
+            .devices(devs)
+            .suspendable(true);
+        assert!(matches!(b.build(), Err(ConfigurationError::Conflicting(_))));
+
+        // 4. Non-suspendable VmmHandle returns Unsupported on suspend_to and wake.
+        let connection = ControlConnection::new();
+        let handle = VmmHandle {
+            connected: connection.0.clone(),
+            vm_ctl_tx: utils::pollable_channel::pollable_channel().unwrap().0,
+            pause_supported: true,
+            suspend_supported: false,
+        };
+        let f = std::fs::File::open("/dev/null").unwrap();
+        assert!(matches!(
+            unsafe { handle.suspend_to(f, std::time::Duration::from_secs(1)) },
+            Err(VmControlError::Unsupported(_))
+        ));
+        assert!(matches!(handle.wake(), Err(VmControlError::Unsupported(_))));
     }
 }

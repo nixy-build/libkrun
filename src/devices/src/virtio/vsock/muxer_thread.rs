@@ -295,8 +295,12 @@ impl MuxerThread {
         }
         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
         loop {
-            if self.drain_rxq() {
-                self.interrupt.signal_used_queue();
+            {
+                #[cfg(target_os = "linux")]
+                let _pass = crate::virtio::ram_gate::enter();
+                if self.drain_rxq() {
+                    self.interrupt.signal_used_queue();
+                }
             }
 
             match self
@@ -305,6 +309,8 @@ impl MuxerThread {
             {
                 Ok(ev_cnt) => {
                     for ev in &epoll_events[0..ev_cnt] {
+                        #[cfg(target_os = "linux")]
+                        let _pass = crate::virtio::ram_gate::enter();
                         debug!("Event: ev.data={} ev.fd={:?}", ev.data(), ev.fd());
                         if ev.data() == RX_AVAILABLE_TOKEN {
                             let _ = self.rx_available_evt.read();
@@ -474,6 +480,69 @@ mod tests {
                 rxq.lock().unwrap().pop(),
                 Some(MuxerRx::Reset { .. })
             ));
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn ram_gate_blocks_muxer_thread_while_closed_and_drains_once_on_open() {
+            use crate::legacy::DummyIrqChip;
+            use crate::virtio::queue::tests::VirtQueue;
+            use crate::virtio::ram_gate;
+            use std::time::{Duration, Instant};
+            use utils::eventfd::EFD_NONBLOCK;
+
+            const VIRTQ_DESC_F_WRITE: u16 = 2;
+
+            let _guard = ram_gate::test_lock();
+            let owner = ram_gate::claim().expect("claim gate");
+            assert!(owner.close(Instant::now() + Duration::from_secs(1)));
+
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            vq.dtable[0].addr.set(0x1000);
+            vq.dtable[0].len.set(128);
+            vq.dtable[0].flags.set(VIRTQ_DESC_F_WRITE);
+            vq.avail.ring[0].set(0);
+            vq.avail.idx.set(1);
+            let queue = Arc::new(Mutex::new(vq.create_queue()));
+
+            let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
+            rxq.lock().unwrap().push(MuxerRx::Reset {
+                local_port: 1000,
+                peer_port: 2000,
+            });
+            let proxies = Arc::new(RwLock::new(ProxyTable::default()));
+            let (reaper_tx, _reaper_rx) = unbounded();
+            let rx_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+            let muxer = MuxerThread::new(
+                3,
+                Epoll::new().unwrap(),
+                Arc::clone(&rxq),
+                proxies,
+                mem.clone(),
+                queue,
+                InterruptTransport::new(DummyIrqChip::new().into(), "vsock-gate".into()).unwrap(),
+                reaper_tx,
+                HashMap::new(),
+                rx_evt,
+            );
+            muxer.run();
+
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(
+                vq.used.idx.get(),
+                0,
+                "muxer thread must make no guest access while gate is closed"
+            );
+            assert!(!rxq.lock().unwrap().is_empty());
+
+            owner.open();
+            let dl = Instant::now() + Duration::from_secs(2);
+            while vq.used.idx.get() < 1 && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(vq.used.idx.get(), 1);
+            assert!(rxq.lock().unwrap().is_empty());
         }
     }
 }

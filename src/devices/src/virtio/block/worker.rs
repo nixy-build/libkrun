@@ -313,7 +313,13 @@ impl BlockWorker {
                                 if let Err(e) = pool.event.read() {
                                     error!("Failed to get read completion event: {e:?}");
                                 }
-                                self.process_read_completions(pool);
+                                #[cfg(target_os = "linux")]
+                                let pass = crate::virtio::ram_gate::enter();
+                                self.process_read_completions(
+                                    pool,
+                                    #[cfg(target_os = "linux")]
+                                    &pass,
+                                );
                             }
                             EventSet::IN if source == stop_ev_fd => {
                                 debug!("stopping worker thread");
@@ -321,10 +327,14 @@ impl BlockWorker {
                                 if let Some(pool) = read_pool.as_mut() {
                                     pool.jobs.take();
                                     for completion in pool.completions.iter() {
+                                        #[cfg(target_os = "linux")]
+                                        let _pass = crate::virtio::ram_gate::enter();
                                         let (head, len) =
                                             write_read_completion(&self.mem, completion);
                                         self.add_used(head, len);
                                     }
+                                    #[cfg(target_os = "linux")]
+                                    let _pass = crate::virtio::ram_gate::enter();
                                     self.signal_used_queue();
                                 }
                                 return;
@@ -362,7 +372,11 @@ impl BlockWorker {
         }
     }
 
-    fn process_read_completions(&mut self, pool: &mut ReadPool) {
+    fn process_read_completions(
+        &mut self,
+        pool: &mut ReadPool,
+        #[cfg(target_os = "linux")] _pass: &crate::virtio::ram_gate::Pass,
+    ) {
         let pending = pool.pending;
         for completion in pool.completions.try_iter() {
             pool.pending -= 1;
@@ -377,11 +391,31 @@ impl BlockWorker {
     fn process_virtio_queues(&mut self, mut read_pool: Option<&mut ReadPool>) {
         let mem = self.mem.clone();
         loop {
-            self.device_queue.queue.disable_notification(&mem).unwrap();
-            while let Some(head) = self.device_queue.queue.pop(&mem) {
-                self.dispatch_request(&mem, read_pool.as_deref_mut(), head);
+            {
+                #[cfg(target_os = "linux")]
+                let _pass = crate::virtio::ram_gate::enter();
+                self.device_queue.queue.disable_notification(&mem).unwrap();
             }
-            if !self.device_queue.queue.enable_notification(&mem).unwrap() {
+            loop {
+                #[cfg(target_os = "linux")]
+                let pass = crate::virtio::ram_gate::enter();
+                let Some(head) = self.device_queue.queue.pop(&mem) else {
+                    break;
+                };
+                self.dispatch_request(
+                    &mem,
+                    read_pool.as_deref_mut(),
+                    head,
+                    #[cfg(target_os = "linux")]
+                    pass,
+                );
+            }
+            let more = {
+                #[cfg(target_os = "linux")]
+                let _pass = crate::virtio::ram_gate::enter();
+                self.device_queue.queue.enable_notification(&mem).unwrap()
+            };
+            if !more {
                 break;
             }
         }
@@ -392,6 +426,7 @@ impl BlockWorker {
         mem: &GuestMemoryMmap,
         read_pool: Option<&mut ReadPool>,
         head: DescriptorChain<'_>,
+        #[cfg(target_os = "linux")] mut _pass: crate::virtio::ram_gate::Pass,
     ) {
         let head_index = head.index;
         let buffers: Vec<_> = head
@@ -414,7 +449,7 @@ impl BlockWorker {
             self.signal_used_queue();
             return;
         };
-        let status_writer = writer.split_at(data_len).unwrap();
+        let mut status_writer = writer.split_at(data_len).unwrap();
         let mut reader = match Reader::new(mem, head.clone()) {
             Ok(r) => r,
             Err(e) => {
@@ -443,14 +478,64 @@ impl BlockWorker {
         if request_header.request_type == VIRTIO_BLK_T_IN
             && let Some(pool) = read_pool
         {
-            self.process_read_completions(pool);
+            self.process_read_completions(
+                pool,
+                #[cfg(target_os = "linux")]
+                &_pass,
+            );
+            let mut rebuilt = false;
             if pool.pending == pool.workers.len() {
+                drop(writer);
+                drop(status_writer);
+                drop(reader);
+                #[cfg(target_os = "linux")]
+                drop(_pass);
                 let completion = pool.completions.recv().unwrap();
+                #[cfg(target_os = "linux")]
+                {
+                    _pass = crate::virtio::ram_gate::enter();
+                }
                 pool.pending -= 1;
-                let (head, len) = write_read_completion(mem, completion);
-                self.add_used(head, len);
+                let (c_head, len) = write_read_completion(mem, completion);
+                self.add_used(c_head, len);
                 self.signal_used_queue();
+                rebuilt = true;
+                writer = match Writer::from_guest_buffers(mem, buffers.iter().copied()) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        error!("invalid descriptor chain after recv: {e:?}");
+                        self.add_used(head_index, 0);
+                        self.signal_used_queue();
+                        return;
+                    }
+                };
+                status_writer = writer.split_at(data_len).unwrap();
+                reader = match Reader::new(mem, head.clone()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        error!("invalid descriptor chain after recv: {e:?}");
+                        self.complete_request(
+                            head_index,
+                            status_writer,
+                            Err(RequestError::InvalidDataLength),
+                        );
+                        return;
+                    }
+                };
+                let _: RequestHeader = match reader.read_obj() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        error!("invalid request header after recv: {e:?}");
+                        self.complete_request(
+                            head_index,
+                            status_writer,
+                            Err(RequestError::ReadingFromDescriptor(e)),
+                        );
+                        return;
+                    }
+                };
             }
+            let _ = rebuilt;
             if !data_len.is_multiple_of(512) {
                 self.complete_request(
                     head_index,
@@ -714,14 +799,28 @@ mod tests {
                 None,
             );
             let mut pool = parallel.then(|| ReadPool::new(2, &worker.disk));
-            worker.dispatch_request(&mem, pool.as_mut(), head);
+            #[cfg(target_os = "linux")]
+            let pass = crate::virtio::ram_gate::enter();
+            worker.dispatch_request(
+                &mem,
+                pool.as_mut(),
+                head,
+                #[cfg(target_os = "linux")]
+                pass,
+            );
             if let Some(pool) = pool.as_mut()
                 && pool.pending != 0
             {
                 assert_eq!(mem.read_obj::<u8>(status_addr).unwrap(), 0xff);
                 mem.write_slice(&[0; 32], GuestAddress(0)).unwrap();
                 wait_for_completion(pool);
-                worker.process_read_completions(pool);
+                #[cfg(target_os = "linux")]
+                let pass = crate::virtio::ram_gate::enter();
+                worker.process_read_completions(
+                    pool,
+                    #[cfg(target_os = "linux")]
+                    &pass,
+                );
             }
 
             assert_eq!(mem.read_obj::<u8>(status_addr).unwrap(), status as u8);
@@ -930,5 +1029,238 @@ mod tests {
             disk.file.read().unwrap().read(&mut data[..], 0).unwrap();
             assert_eq!(data, [0x11; 512]);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ram_gate_blocks_block_worker_while_closed_and_completes_once_on_open() {
+        use crate::virtio::ram_gate;
+        use std::time::{Duration, Instant};
+
+        let _guard = ram_gate::test_lock();
+        let owner = ram_gate::claim().expect("claim gate");
+        assert!(owner.close(Instant::now() + Duration::from_secs(1)));
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
+        let _head = create_descriptor_chain(
+            &mem,
+            GuestAddress(0),
+            GuestAddress(0x1000),
+            vec![
+                (DescriptorType::Readable, 16),
+                (DescriptorType::Writable, 513),
+            ],
+            0,
+        )
+        .unwrap();
+        mem.write_obj(
+            RequestHeader {
+                request_type: VIRTIO_BLK_T_IN,
+                sector: 0,
+                ..Default::default()
+            },
+            GuestAddress(0x1000),
+        )
+        .unwrap();
+        queue.avail.ring[0].set(0);
+        queue.avail.idx.set(1);
+
+        let queue_evt = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let stop_fd = EventFd::new(EFD_NONBLOCK).unwrap();
+        let stop_trigger = stop_fd.try_clone().unwrap();
+        let worker = BlockWorker::new(
+            DeviceQueue::new(queue.create_queue(), Arc::clone(&queue_evt)),
+            InterruptTransport::new(DummyIrqChip::new().into(), "blk-gate".into()).unwrap(),
+            mem.clone(),
+            test_disk(false),
+            stop_fd,
+            false,
+            None,
+        );
+        let handle = worker.run();
+        queue_evt.write(1).unwrap();
+
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            queue.used.idx.get(),
+            0,
+            "block worker must make no guest access while gate is closed"
+        );
+
+        owner.open();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while queue.used.idx.get() < 1 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(queue.used.idx.get(), 1);
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(0x1010)).unwrap(), 0x11);
+        assert_eq!(
+            mem.read_obj::<u8>(GuestAddress(0x1010 + 512)).unwrap(),
+            VIRTIO_BLK_S_OK as u8
+        );
+
+        stop_trigger.write(1).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ram_gate_closes_while_block_waiting_on_read_pool_completion_and_completes_after_open() {
+        use crate::virtio::ram_gate;
+        use std::time::{Duration, Instant};
+
+        let _guard = ram_gate::test_lock();
+        let owner = ram_gate::claim().expect("claim gate");
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
+        mem.write_obj(
+            RequestHeader {
+                request_type: VIRTIO_BLK_T_IN,
+                sector: 0,
+                ..Default::default()
+            },
+            GuestAddress(0x1000),
+        )
+        .unwrap();
+
+        let (comp_tx, comp_rx) = unbounded::<ReadCompletion>();
+        let (job_tx, _job_rx) = unbounded::<ReadJob>();
+        let mut pool = ReadPool {
+            jobs: Some(job_tx),
+            completions: comp_rx,
+            event: EventFd::new(EFD_NONBLOCK).unwrap(),
+            workers: vec![thread::spawn(|| {})],
+            pending: 1,
+        };
+        let mut worker = BlockWorker::new(
+            DeviceQueue::new(
+                queue.create_queue(),
+                Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
+            ),
+            InterruptTransport::new(DummyIrqChip::new().into(), "blk-recv".into()).unwrap(),
+            mem.clone(),
+            test_disk(false),
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            true,
+            None,
+        );
+
+        let mem_t = mem.clone();
+        let h = thread::spawn(move || {
+            let head = create_descriptor_chain(
+                &mem_t,
+                GuestAddress(0),
+                GuestAddress(0x1000),
+                vec![
+                    (DescriptorType::Readable, 16),
+                    (DescriptorType::Writable, 513),
+                ],
+                0,
+            )
+            .unwrap();
+            let pass = ram_gate::enter();
+            worker.dispatch_request(&mem_t, Some(&mut pool), head, pass);
+        });
+
+        thread::sleep(Duration::from_millis(40));
+        assert!(
+            owner.close(Instant::now() + Duration::from_secs(1)),
+            "close must succeed while dispatch_request is blocked in pool.completions.recv()"
+        );
+
+        comp_tx
+            .send(ReadCompletion {
+                job: ReadJob {
+                    head_index: 1,
+                    sector: 0,
+                    data_len: 512,
+                    buffers: vec![(GuestAddress(0x2000), 513)],
+                    _buffer_permit: ReadBufferPermit::try_acquire(512).unwrap(),
+                },
+                data: Some(vec![0x77; 512]),
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            queue.used.idx.get(),
+            0,
+            "unblocked completion must not touch guest RAM while gate is closed"
+        );
+
+        owner.open();
+        h.join().unwrap();
+        assert_eq!(queue.used.idx.get(), 1);
+        assert_eq!(mem.read_obj::<u8>(GuestAddress(0x2000)).unwrap(), 0x77);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ram_gate_close_times_out_during_disk_op_inside_pass() {
+        use crate::virtio::ram_gate;
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        let _guard = ram_gate::test_lock();
+        let owner = ram_gate::claim().expect("claim gate");
+        let disk = test_disk(false);
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
+        mem.write_obj(
+            RequestHeader {
+                request_type: VIRTIO_BLK_T_IN,
+                sector: 0,
+                ..Default::default()
+            },
+            GuestAddress(0x1000),
+        )
+        .unwrap();
+        let mut worker = BlockWorker::new(
+            DeviceQueue::new(
+                queue.create_queue(),
+                Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
+            ),
+            InterruptTransport::new(DummyIrqChip::new().into(), "blk-timeout".into()).unwrap(),
+            mem.clone(),
+            DiskProperties::new(Arc::clone(&disk.file), Vec::new(), CacheType::Unsafe).unwrap(),
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            false,
+            None,
+        );
+
+        // Hold the disk's write lock so a synchronous disk read inside dispatch_request
+        // genuinely blocks inside an active RAM gate pass.
+        let disk_guard = disk.file.write().unwrap();
+
+        let started = Arc::new(Barrier::new(2));
+        let started_c = Arc::clone(&started);
+        let mem_t = mem.clone();
+        let h = thread::spawn(move || {
+            let head = create_descriptor_chain(
+                &mem_t,
+                GuestAddress(0),
+                GuestAddress(0x1000),
+                vec![
+                    (DescriptorType::Readable, 16),
+                    (DescriptorType::Writable, 513),
+                ],
+                0,
+            )
+            .unwrap();
+            let pass = ram_gate::enter();
+            started_c.wait();
+            worker.dispatch_request(&mem_t, None, head, pass);
+        });
+        started.wait();
+        thread::sleep(Duration::from_millis(20));
+
+        assert!(
+            !owner.close(Instant::now() + Duration::from_millis(50)),
+            "close must time out when a disk operation is blocked inside a pass"
+        );
+        drop(disk_guard);
+        h.join().unwrap();
     }
 }

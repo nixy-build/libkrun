@@ -126,6 +126,9 @@ pub struct VmResources {
     /// Whether to opt private anonymous guest RAM into KSM.
     #[cfg(target_os = "linux")]
     pub mergeable_ram: bool,
+    /// Whether this VM opts into suspend-in-place (Linux x86_64 KVM).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub suspendable: bool,
     /// Whether to expose ACPI tables (x86_64). When disabled, virtio-mmio devices are
     /// discovered via the kernel command line and SMP uses the MP table.
     pub acpi_enabled: bool,
@@ -286,6 +289,8 @@ mod tests {
             transparent_huge_pages: false,
             #[cfg(target_os = "linux")]
             mergeable_ram: false,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            suspendable: false,
             acpi_enabled: false,
             serial_consoles: Vec::new(),
             kernel_console: None,

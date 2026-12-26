@@ -142,6 +142,9 @@ pub enum StartMicrovmError {
     FirmwareRead(io::Error),
     /// Memory regions are overlapping or mmap fails.
     GuestMemoryMmap(String),
+    /// Suspend-in-place configuration requirements were not met.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    SuspendConfig(String),
     /// The BZIP2 decoder couldn't decompress the kernel.
     ImageBz2Decoder(io::Error),
     /// Cannot find compressed kernel in file.
@@ -435,6 +438,8 @@ impl Display for StartMicrovmError {
                 write!(f, "Cannot open the file containing the kernel code: {err}")
             }
             AttachDevice(ref err) => write!(f, "Cannot attach device: {err}"),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            SuspendConfig(ref err) => write!(f, "Suspend-in-place configuration error: {err}"),
             RegisterBalloonDevice(ref err) => {
                 let mut err_msg = format!("{err}");
                 err_msg = err_msg.replace('\"', "");
@@ -912,6 +917,39 @@ pub fn build_microvm(
             Ok(())
         },
     )?;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    let ram_owner = if vm_resources.suspendable {
+        if vm_resources.split_irqchip {
+            return Err(StartMicrovmError::SuspendConfig(
+                "suspendable VM requires in-kernel irqchip".into(),
+            ));
+        }
+        if use_vhost_user || fs_shm_sizes.iter().any(Option::is_some) || gpu_shm_size.is_some() {
+            return Err(StartMicrovmError::SuspendConfig(
+                "suspendable VM is incompatible with vhost-user or SHM devices".into(),
+            ));
+        }
+        if requirements.iter().any(|r| !r.suspend_compatible) {
+            return Err(StartMicrovmError::SuspendConfig(
+                "suspendable VM only supports blk, pmem, vsock without TSI, console, rng, and balloon devices".into(),
+            ));
+        }
+        crate::vmm::suspend::validate_ram_regions(&guest_memory)
+            .map_err(StartMicrovmError::SuspendConfig)?;
+        let owner = devices::virtio::ram_gate::claim().ok_or_else(|| {
+            StartMicrovmError::SuspendConfig("RAM gate is already claimed in this process".into())
+        })?;
+        Some(owner)
+    } else {
+        None
+    };
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    let ram_backing: Vec<crate::vmm::suspend::RamBacking> = guest_memory
+        .iter()
+        .map(|_| crate::vmm::suspend::RamBacking::AsBuilt)
+        .collect();
 
     let vcpu_config = vm_resources.vcpu_config();
 
@@ -1528,6 +1566,16 @@ pub fn build_microvm(
         ram_in_blocks: payload_config.ram_in_blocks,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         paused_clock: None,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        power: crate::vmm::suspend::Power::Running,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        ram_owner,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        ram_backing,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        image_id: None,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+        mergeable_ram: vm_resources.mergeable_ram,
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "aarch64", target_arch = "riscv64")

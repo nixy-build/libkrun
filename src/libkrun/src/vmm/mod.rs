@@ -18,6 +18,9 @@ pub mod resources;
 /// Signal handling utilities.
 #[cfg(target_os = "linux")]
 pub mod signal_handler;
+/// Suspend-in-place state machine (Linux x86_64 KVM).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+pub mod suspend;
 /// Wrappers over structures used to configure the VMM.
 pub mod vmm_config;
 
@@ -208,6 +211,16 @@ pub struct Vmm {
     pub(crate) ram_in_blocks: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) paused_clock: Option<kvm_clock_data>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub(crate) power: suspend::Power,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub(crate) ram_owner: Option<devices::virtio::ram_gate::Owner>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub(crate) ram_backing: Vec<suspend::RamBacking>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub(crate) image_id: Option<(u64, u64)>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub(crate) mergeable_ram: bool,
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "riscv64")
@@ -229,10 +242,20 @@ enum VcpuRunState {
 
 /// Out-of-band request to the running VM's event loop.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum VmCtl {
     Pause,
     Resume,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    Suspend {
+        image: std::fs::File,
+        budget: Duration,
+        reply: Sender<std::result::Result<suspend::SuspendReport, suspend::SuspendError>>,
+    },
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    Wake {
+        reply: Sender<std::result::Result<(), suspend::SuspendError>>,
+    },
 }
 
 impl Vmm {
@@ -444,6 +467,88 @@ impl Vmm {
             .collect()
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    fn handle_suspend(
+        &mut self,
+        image: std::fs::File,
+        budget: Duration,
+        reply: Sender<std::result::Result<suspend::SuspendReport, suspend::SuspendError>>,
+    ) {
+        use vm_memory::GuestMemoryBackend;
+
+        let Some(owner) = self.ram_owner.take() else {
+            let _ = reply.send(Err(suspend::SuspendError::NotRunning));
+            return;
+        };
+        let mut regions = Vec::new();
+        let mut offset = 0u64;
+        for region in self.guest_memory.iter() {
+            regions.push(suspend::RegionSpan {
+                addr: region.as_ptr(),
+                len: region.size(),
+                file_offset: offset,
+            });
+            offset = offset.saturating_add(region.size() as u64);
+        }
+        let mut ops = suspend::OsMemOps;
+        // Split borrows cleanly via raw pointers to self for pause/resume callbacks.
+        // SAFETY: pause_vcpus and resume_vcpus only touch vcpus_handles, vm, paused_clock, vcpu_run_state;
+        // they never touch power, ram_owner, ram_backing, or image_id.
+        let vmm_ptr: *mut Vmm = self;
+        let mut power = self.power;
+        let mut backing = std::mem::take(&mut self.ram_backing);
+        let mut image_id = self.image_id;
+        let mergeable_ram = self.mergeable_ram;
+        let res = suspend::suspend_regions(
+            &mut ops,
+            &regions,
+            &mut backing,
+            &mut image_id,
+            &mut power,
+            &owner,
+            mergeable_ram,
+            image,
+            budget,
+            || unsafe { (*vmm_ptr).pause() },
+            || unsafe { (*vmm_ptr).resume() },
+        );
+        self.power = power;
+        self.ram_backing = backing;
+        self.image_id = image_id;
+        let terminal = matches!(res, Err(suspend::SuspendError::Stuck(_)));
+        if terminal {
+            // Keep gate closed on terminal failure by leaking the Owner before _exit.
+            std::mem::forget(owner);
+            let _ = reply.send(res);
+            self.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
+        }
+        self.ram_owner = Some(owner);
+        let _ = reply.send(res);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    fn handle_wake(&mut self, reply: Sender<std::result::Result<(), suspend::SuspendError>>) {
+        match self.power.wake_plan() {
+            Ok(false) => {
+                let _ = reply.send(Ok(()));
+            }
+            Ok(true) => {
+                if let Err(e) = self.resume() {
+                    self.power = suspend::Power::Failed;
+                    let _ = reply.send(Err(suspend::SuspendError::Stuck(format!(
+                        "wake resume failed: {e}"
+                    ))));
+                    self.stop(i32::from(FC_EXIT_CODE_GENERIC_ERROR));
+                }
+                self.power = suspend::Power::Running;
+                let _ = reply.send(Ok(()));
+            }
+            Err(err) => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+
     /// Configures the system for boot.
     #[allow(clippy::too_many_arguments)]
     pub fn configure_system(
@@ -635,14 +740,67 @@ impl Subscriber for Vmm {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if source == self.vm_ctl_rx.as_raw_fd() && event_set == EventSet::IN {
             while let Ok(Some(req)) = self.vm_ctl_rx.try_recv() {
-                let res = match req {
-                    VmCtl::Pause => self.pause(),
-                    VmCtl::Resume => self.resume(),
-                };
-                if let Err(e) = res {
-                    error!("vm {req:?} failed: {e}");
-                    #[cfg(target_os = "linux")]
-                    return;
+                match req {
+                    VmCtl::Pause => {
+                        #[cfg(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            not(feature = "tee")
+                        ))]
+                        if !self.power.can_legacy_pause() {
+                            error!("vm Pause refused in state {:?}", self.power);
+                            continue;
+                        }
+                        if let Err(e) = self.pause() {
+                            error!("vm Pause failed: {e}");
+                            #[cfg(target_os = "linux")]
+                            return;
+                        }
+                        #[cfg(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            not(feature = "tee")
+                        ))]
+                        {
+                            self.power = suspend::Power::LegacyPaused;
+                        }
+                    }
+                    VmCtl::Resume => {
+                        #[cfg(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            not(feature = "tee")
+                        ))]
+                        if !self.power.can_legacy_resume() {
+                            error!("vm Resume refused in state {:?}", self.power);
+                            continue;
+                        }
+                        if let Err(e) = self.resume() {
+                            error!("vm Resume failed: {e}");
+                            #[cfg(target_os = "linux")]
+                            return;
+                        }
+                        #[cfg(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            not(feature = "tee")
+                        ))]
+                        {
+                            self.power = suspend::Power::Running;
+                        }
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+                    VmCtl::Suspend {
+                        image,
+                        budget,
+                        reply,
+                    } => {
+                        self.handle_suspend(image, budget, reply);
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+                    VmCtl::Wake { reply } => {
+                        self.handle_wake(reply);
+                    }
                 }
             }
             return;
