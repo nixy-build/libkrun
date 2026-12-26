@@ -1444,10 +1444,20 @@ mod tests {
         // Wait until the ReadPool thread enters pure_readv; BlockWorker has already
         // queued the ReadJob and returned to epoll.wait() with no pass held.
         entered.wait();
-        let worker_tid = find_block_worker_tids()
-            .into_iter()
-            .find(|tid| !before_tids.contains(tid))
-            .expect("newly spawned block worker TID");
+        let tid_dl = Instant::now() + Duration::from_secs(2);
+        let worker_tid = loop {
+            if let Some(tid) = find_block_worker_tids()
+                .into_iter()
+                .find(|tid| !before_tids.contains(tid))
+            {
+                break tid;
+            }
+            assert!(
+                Instant::now() < tid_dl,
+                "newly spawned block worker TID not found"
+            );
+            thread::sleep(Duration::from_millis(1));
+        };
 
         assert!(
             owner.close(Instant::now() + Duration::from_secs(1)),

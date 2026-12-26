@@ -628,7 +628,7 @@ mod tests {
 
             owner.open();
             let dl = Instant::now() + Duration::from_secs(2);
-            while (proxies.read().unwrap().len() > 0 || vq.used.idx.get() < 1)
+            while (!proxies.read().unwrap().is_empty() || vq.used.idx.get() < 1)
                 && Instant::now() < dl
             {
                 thread::sleep(Duration::from_millis(10));
