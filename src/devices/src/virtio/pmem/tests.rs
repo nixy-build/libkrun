@@ -2,6 +2,7 @@ use super::*;
 use crate::virtio::device::{InterruptHandler, InterruptType};
 use crate::virtio::queue::tests::VirtQueue;
 use std::sync::{Arc, Mutex};
+use vm_memory::GuestAddress;
 
 #[test]
 fn partial_config_is_immutable_and_little_endian() {
@@ -143,24 +144,6 @@ fn bad_chains_cannot_write_even_a_partial_status() {
     d.kick();
     assert_eq!(q.used.idx.get(), invalid.len() as u16);
     assert!(d.warned);
-}
-
-#[test]
-fn ring_spanning_a_hole_or_device_window_is_invalid() {
-    let mem = GuestMemoryMmap::from_ranges(&[
-        (GuestAddress(0), 65536),
-        (GuestAddress(65536 + 4096), 4096),
-    ])
-    .unwrap();
-    let table = VirtQueue::new(GuestAddress(0), &mem, 128);
-    let mut queue = table.create_queue();
-    assert!(valid_queue(&queue, &mem));
-    queue.used_ring = GuestAddress(65536 + 4096 - 512);
-    assert!(!valid_queue(&queue, &mem));
-    queue.used_ring = GuestAddress(1 << 32);
-    assert!(!valid_queue(&queue, &mem));
-    queue.used_ring = GuestAddress(u64::MAX - 3);
-    assert!(!valid_queue(&queue, &mem));
 }
 
 #[test]

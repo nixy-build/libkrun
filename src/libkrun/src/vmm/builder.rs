@@ -3171,6 +3171,39 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    ))]
+    fn pmem_windows_are_not_in_device_memory() {
+        use crate::vmm::device_manager::pmem::{Mapping, SUBSECTION};
+        use std::fs::File;
+        use vmm_sys_util::tempfile::TempFile;
+
+        let tmp = TempFile::new().unwrap();
+        tmp.as_file().set_len(SUBSECTION).unwrap();
+        let ro = File::open(tmp.as_path()).unwrap();
+        let mapping = Arc::new(Mapping::new(ro).unwrap());
+
+        let (ram, mut info, mut shm, _) =
+            create_guest_memory(64, None, None, &[], None, false, &Payload::Empty, false).unwrap();
+        shm.reserve_pmem(0, mapping, &mut info).unwrap();
+        let windows = shm.pmem_windows();
+        assert_eq!(windows.len(), 1);
+        let range = &windows[0].range;
+        assert_eq!(range.end - range.start, SUBSECTION);
+
+        let start = GuestAddress(range.start);
+        let last = GuestAddress(range.end - 1);
+        assert!(ram.get_slice(start, 1).is_err());
+        assert!(ram.get_slice(last, 1).is_err());
+        let physical_memory = shm.hypervisor_memory(&ram).unwrap();
+        assert!(physical_memory.get_slice(start, 1).is_err());
+        assert!(physical_memory.get_slice(last, 1).is_err());
+    }
+
+    #[test]
     #[cfg(all(target_os = "linux", not(feature = "tee")))]
     fn test_create_guest_memory_advises_huge_pages_only_when_asked() {
         for thp in [true, false] {

@@ -34,6 +34,8 @@ mod pci;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
 pub mod pmem;
 mod queue;
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+mod queue_checks;
 #[cfg(not(feature = "tee"))]
 pub mod rng;
 #[cfg(target_os = "linux")]

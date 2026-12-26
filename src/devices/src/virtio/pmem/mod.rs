@@ -10,14 +10,13 @@ use polly::event_manager::{EventManager, Subscriber};
 use utils::epoll::{EpollEvent, EventSet};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
-use vm_memory::{
-    Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion,
-};
+use vm_memory::{Bytes, GuestMemoryMmap};
 
 use super::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+use super::queue_checks::{in_ram, valid_queue};
 use super::{
     ActivateError, ActivateResult, DescriptorChain, DeviceQueue, DeviceState, InterruptTransport,
-    Queue, QueueConfig, VirtioDevice,
+    QueueConfig, VirtioDevice,
 };
 
 const DEPTH: u16 = 128;
@@ -101,28 +100,6 @@ impl Pmem {
     }
 }
 
-// A range must fit in one real RAM region. Checking just the last
-// address misses holes and permits partial writes on cross-region I/O.
-fn in_ram(mem: &GuestMemoryMmap, addr: GuestAddress, len: u64) -> bool {
-    mem.find_region(addr).is_some_and(|region| {
-        addr.checked_add(len - 1)
-            .is_some_and(|end| end <= region.last_addr())
-    })
-}
-
-fn valid_queue(queue: &Queue, mem: &GuestMemoryMmap) -> bool {
-    let n = u64::from(queue.size);
-    queue.ready
-        && queue.size.is_power_of_two()
-        && queue.size <= queue.max_size.min(DEPTH)
-        && queue.desc_table.0.is_multiple_of(16)
-        && queue.avail_ring.0.is_multiple_of(2)
-        && queue.used_ring.0.is_multiple_of(4)
-        && in_ram(mem, queue.desc_table, 16 * n)
-        && in_ram(mem, queue.avail_ring, 6 + 2 * n)
-        && in_ram(mem, queue.used_ring, 6 + 8 * n)
-}
-
 fn respond(mem: &GuestMemoryMmap, req: &DescriptorChain<'_>) -> bool {
     if req.flags != VIRTQ_DESC_F_NEXT || req.len != 4 || !in_ram(mem, req.addr, 4) {
         return false;
@@ -191,7 +168,7 @@ impl VirtioDevice for Pmem {
             .map_err(|_| ActivateError::BadActivate)?;
         // The transport consumes the queues and expects activation to succeed.
         // Keep malformed guest rings inert until the next transport reset.
-        if valid_queue(&queues[0].queue, &mem) {
+        if valid_queue(&queues[0].queue, &mem, DEPTH) {
             self.request = queues.pop();
         } else {
             self.warn_once();
