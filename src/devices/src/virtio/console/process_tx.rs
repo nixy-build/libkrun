@@ -80,7 +80,7 @@ pub(crate) fn process_tx(
                             // to write more.
                             return;
                         }
-                        break 'descs;
+                        break;
                     }
                 }
             }
@@ -338,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn tx_write_error_stops_remaining_descriptors_in_chain() {
+    fn tx_write_error_continues_to_remaining_descriptors_in_chain() {
         const VIRTQ_DESC_F_NEXT: u16 = 1;
 
         struct FailSecondOutput {
@@ -399,11 +399,11 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(vq.used.idx.get(), 1);
-        assert_eq!(vq.used.ring[0].get().len, 5);
+        assert_eq!(vq.used.ring[0].get().len, 10);
         assert_eq!(
             *writes.lock().unwrap(),
-            vec![b"first".to_vec()],
-            "remaining descriptors in chain must not be written after a write error"
+            vec![b"first".to_vec(), b"third".to_vec()],
+            "non-BrokenPipe write error must match base behavior and continue to subsequent descriptors"
         );
 
         stop.store(true, Ordering::Release);
