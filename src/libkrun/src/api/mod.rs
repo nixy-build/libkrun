@@ -19,6 +19,8 @@ macro_rules! export_bitflags {
 #[cfg(not(feature = "ffi"))]
 pub(crate) use export_bitflags;
 
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+pub use device_builders::BalloonControl;
 #[cfg(not(feature = "tee"))]
 pub use device_builders::BalloonDevice;
 #[cfg(feature = "blk")]
@@ -62,6 +64,8 @@ pub use device_builders::{GpuCapset, GpuDevice};
 pub use devices::virtio::CrossDomainChannel;
 #[cfg(not(feature = "tee"))]
 pub use devices::virtio::balloon::FreePageReportingMode;
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+pub use devices::virtio::balloon::{BalloonState, TargetChange};
 #[cfg(feature = "blk")]
 pub use devices::virtio::block::{DiskFormat, SyncMode};
 #[cfg(feature = "ffi")]

@@ -35,6 +35,8 @@ use devices::legacy::IrqChip;
 use devices::virtio::CrossDomainChannel;
 #[cfg(not(feature = "tee"))]
 use devices::virtio::balloon::FreePageReportingMode;
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+use devices::virtio::balloon::{BalloonState, TargetChange};
 #[cfg(feature = "blk")]
 use devices::virtio::block::{DiskFormat, SyncMode};
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -1460,6 +1462,34 @@ impl<'vmm> AttachDevice<'vmm> for ConsoleDevice<'vmm> {
     }
 }
 
+/// Non-blocking host control handle for a resizable [`BalloonDevice`].
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+#[derive(Clone)]
+pub struct BalloonControl {
+    inner: Arc<Mutex<devices::virtio::Balloon>>,
+}
+
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+impl BalloonControl {
+    /// Sets the host balloon target in 4 KiB pages, or returns `None` when the device lock is busy.
+    pub fn try_inflate_to(&self, pages: u32) -> Option<TargetChange> {
+        let mut balloon = self.inner.try_lock().ok()?;
+        Some(balloon.inflate_to(pages))
+    }
+
+    /// Sets the host balloon target to 0, or returns `None` when the device lock is busy.
+    pub fn try_clear(&self) -> Option<TargetChange> {
+        let mut balloon = self.inner.try_lock().ok()?;
+        Some(balloon.clear_target())
+    }
+
+    /// Reads the current balloon state snapshot, or returns `None` when the device lock is busy.
+    pub fn try_state(&self) -> Option<BalloonState> {
+        let balloon = self.inner.try_lock().ok()?;
+        Some(balloon.state())
+    }
+}
+
 /// A virtio balloon device for dynamic memory management.
 #[cfg(not(feature = "tee"))]
 pub struct BalloonDevice {
@@ -1476,6 +1506,18 @@ impl BalloonDevice {
         Ok(Self {
             inner: Arc::new(Mutex::new(balloon)),
         })
+    }
+
+    /// Enable host-driven balloon inflate/deflate and return a non-blocking control handle.
+    ///
+    /// Call before adding this device to a [`DeviceManager`].
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn enable_resize(&mut self) -> BalloonControl {
+        self.inner.lock().unwrap().enable_resize();
+        BalloonControl {
+            inner: self.inner.clone(),
+        }
     }
 
     /// Set how memory that the guest reports as free is given back to the host. Defaults to
@@ -2777,6 +2819,40 @@ mod tests {
 
         balloon.set_free_page_reporting_mode(FreePageReportingMode::Default);
         assert!(!balloon.requirements().replaces_guest_ram);
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    #[test]
+    fn balloon_control_is_send_sync_clone() {
+        fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+        assert_send_sync_clone::<BalloonControl>();
+
+        let mut balloon = BalloonDevice::new().unwrap();
+        let ctrl1 = balloon.enable_resize();
+        let ctrl2 = ctrl1.clone();
+        let change = ctrl1.try_inflate_to(64).unwrap();
+        assert_eq!(change.before.target_pages, 0);
+        assert!(!change.notified);
+        assert_eq!(ctrl2.try_state().unwrap().target_pages, 64);
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    #[test]
+    fn try_calls_return_none_while_locked() {
+        let mut balloon = BalloonDevice::new().unwrap();
+        let ctrl = balloon.enable_resize();
+        let guard = balloon.inner.lock().unwrap();
+        assert!(ctrl.try_state().is_none());
+        assert!(ctrl.try_inflate_to(128).is_none());
+        assert!(ctrl.try_clear().is_none());
+        drop(guard);
+
+        let inflated = ctrl.try_inflate_to(128).unwrap();
+        assert_eq!(inflated.before.target_pages, 0);
+        assert_eq!(ctrl.try_state().unwrap().target_pages, 128);
+        let cleared = ctrl.try_clear().unwrap();
+        assert_eq!(cleared.before.target_pages, 128);
+        assert_eq!(ctrl.try_state().unwrap().target_pages, 0);
     }
 
     #[cfg(unix)]

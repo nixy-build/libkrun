@@ -15,6 +15,24 @@ impl Balloon {
     }
 
     pub(crate) fn handle_ifq_event(&mut self, event: &EpollEvent) {
+        #[cfg(target_os = "linux")]
+        if self.resize_enabled() {
+            debug!("balloon: inflate queue event");
+
+            let event_set = event.event_set();
+            if event_set != EventSet::IN {
+                warn!("balloon: inflate unexpected event {event_set:?}");
+                return;
+            }
+
+            if let Err(e) = self.queue_event(IFQ_INDEX).read() {
+                error!("Failed to read balloon inflate queue event: {e:?}");
+            } else if self.process_ifq() {
+                self.device_state.signal_used_queue();
+            }
+            return;
+        }
+
         error!("balloon: unsupported inflate queue event");
 
         let event_set = event.event_set();
@@ -29,6 +47,24 @@ impl Balloon {
     }
 
     pub(crate) fn handle_dfq_event(&mut self, event: &EpollEvent) {
+        #[cfg(target_os = "linux")]
+        if self.resize_enabled() {
+            debug!("balloon: deflate queue event");
+
+            let event_set = event.event_set();
+            if event_set != EventSet::IN {
+                warn!("balloon: deflate unexpected event {event_set:?}");
+                return;
+            }
+
+            if let Err(e) = self.queue_event(DFQ_INDEX).read() {
+                error!("Failed to read balloon deflate queue event: {e:?}");
+            } else if self.process_dfq() {
+                self.device_state.signal_used_queue();
+            }
+            return;
+        }
+
         error!("balloon: unsupported deflate queue event");
 
         let event_set = event.event_set();
