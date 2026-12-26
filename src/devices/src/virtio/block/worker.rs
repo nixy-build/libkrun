@@ -1422,12 +1422,32 @@ mod tests {
             true,
             Some(std::num::NonZeroUsize::new(1).unwrap()),
         );
+        fn find_block_worker_tids() -> std::collections::HashSet<String> {
+            let mut tids = std::collections::HashSet::new();
+            if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+                for entry in entries.flatten() {
+                    let tid = entry.file_name().to_string_lossy().into_owned();
+                    if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm"))
+                        && comm.trim() == "block worker"
+                    {
+                        tids.insert(tid);
+                    }
+                }
+            }
+            tids
+        }
+
+        let before_tids = find_block_worker_tids();
         let h = worker.run();
         queue_evt.write(1).unwrap();
 
         // Wait until the ReadPool thread enters pure_readv; BlockWorker has already
         // queued the ReadJob and returned to epoll.wait() with no pass held.
         entered.wait();
+        let worker_tid = find_block_worker_tids()
+            .into_iter()
+            .find(|tid| !before_tids.contains(tid))
+            .expect("newly spawned block worker TID");
 
         assert!(
             owner.close(Instant::now() + Duration::from_secs(1)),
@@ -1441,7 +1461,31 @@ mod tests {
             *lock.lock().unwrap() = true;
             cv.notify_all();
         }
-        thread::sleep(Duration::from_millis(60));
+        // Deterministically wait until the block worker leaves epoll_wait and parks
+        // on SYS_futex inside ram_gate::enter(), failing immediately if it touches
+        // guest RAM while the gate is closed.
+        let futex_nr = libc::SYS_futex.to_string();
+        let syscall_path = format!("/proc/self/task/{worker_tid}/syscall");
+        let dl = Instant::now() + Duration::from_secs(2);
+        let mut parked_on_gate = false;
+        while Instant::now() < dl {
+            assert_eq!(
+                queue.used.idx.get(),
+                0,
+                "read completion epoll handler must not touch guest RAM while gate is closed"
+            );
+            if let Ok(sc) = std::fs::read_to_string(&syscall_path)
+                && sc.split_whitespace().next() == Some(futex_nr.as_str())
+            {
+                parked_on_gate = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            parked_on_gate,
+            "block worker did not park in ram_gate::enter() (SYS_futex) on completion event"
+        );
         assert_eq!(
             queue.used.idx.get(),
             0,

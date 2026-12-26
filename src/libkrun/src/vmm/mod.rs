@@ -885,7 +885,7 @@ impl Subscriber for Vmm {
 mod suspend_vmm_tests {
     use super::*;
     use crate::vmm::device_manager::irq::IrqAllocator;
-    use crate::vmm::linux::vstate::{KvmContext, VcpuEvent, VcpuHandle, Vm};
+    use crate::vmm::linux::vstate::{KvmContext, Vcpu, VcpuEvent, VcpuHandle, Vm};
     use arch::{IRQ_BASE, IRQ_MAX, MMIO_MEM_START};
     use crossbeam_channel::{bounded, unbounded};
     use std::fs::File;
@@ -936,6 +936,7 @@ mod suspend_vmm_tests {
         ram_owner: Option<devices::virtio::ram_gate::Owner>,
         block_first_pause_init: bool,
     ) -> (Vmm, FakeVcpuControl) {
+        Vcpu::register_kick_signal_handler();
         let kvm = KvmContext::new().expect("KVM context");
         let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), ram_len)]).unwrap();
         let mut vm = Vm::new(kvm.fd()).expect("KVM vm");
