@@ -36,6 +36,8 @@ pub mod pmem;
 mod queue;
 #[cfg(all(target_os = "linux", not(feature = "tee")))]
 mod queue_checks;
+#[cfg(target_os = "linux")]
+pub mod ram_gate;
 #[cfg(not(feature = "tee"))]
 pub mod rng;
 #[cfg(target_os = "linux")]

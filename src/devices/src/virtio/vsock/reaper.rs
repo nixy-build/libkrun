@@ -37,6 +37,8 @@ impl ReaperThread {
         }
 
         if !expired.is_empty() {
+            #[cfg(target_os = "linux")]
+            let _pass = crate::virtio::ram_gate::enter();
             let mut pmap = self.proxy_map.write().unwrap();
             for key in expired {
                 debug!("reaping proxy: {key:?}");
@@ -121,5 +123,43 @@ mod tests {
         reaper.released_map.insert(new, Instant::now() - TIMEOUT);
         reaper.check_expiration();
         assert!(proxies.read().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ram_gate_blocks_reaper_while_closed_and_reaps_once_on_open() {
+        use crate::virtio::ram_gate;
+
+        let _guard = ram_gate::test_lock();
+        let owner = ram_gate::claim().expect("claim gate");
+        assert!(owner.close(Instant::now() + Duration::from_secs(1)));
+
+        let proxies = Arc::new(RwLock::new(ProxyTable::default()));
+        let (_sender, receiver) = unbounded();
+        let mut reaper = ReaperThread::new(receiver, proxies.clone());
+        let id = (3456u64 << 32) | 4567;
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+        let queue = Arc::new(Mutex::new(Queue::new(256)));
+        let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let proxy = UnixProxy::new_reverse(id, 3, 4567, 3456, socket.into(), mem, queue, rxq);
+        let key = proxies.write().unwrap().insert(id, Box::new(proxy));
+        reaper.released_map.insert(key, Instant::now() - TIMEOUT);
+
+        let h = thread::spawn(move || {
+            reaper.check_expiration();
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            proxies.read().unwrap().get(&id).is_some(),
+            "reaper must not remove proxy while gate is closed"
+        );
+
+        owner.open();
+        h.join().unwrap();
+        assert!(
+            proxies.read().unwrap().get(&id).is_none(),
+            "reaper must remove expired proxy once gate opens"
+        );
     }
 }

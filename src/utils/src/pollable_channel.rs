@@ -30,16 +30,26 @@ struct Inner<T: Send> {
     queue: Mutex<VecDeque<T>>,
 }
 
-#[derive(Clone)]
 pub struct PollableChannelSender<T: Send> {
     inner: Arc<Inner<T>>,
+}
+
+impl<T: Send> Clone for PollableChannelSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl<T: Send> PollableChannelSender<T> {
     pub fn send(&self, msg: T) -> io::Result<()> {
         let mut data_lock = self.inner.queue.lock().unwrap();
         data_lock.push_back(msg);
-        self.inner.eventfd.write(1)?;
+        if let Err(e) = self.inner.eventfd.write(1) {
+            data_lock.pop_back();
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -49,14 +59,24 @@ impl<T: Send> PollableChannelSender<T> {
         let old_len = data_lock.len();
         data_lock.extend(msg_iterator);
         let num_added_items = data_lock.len() - old_len;
-        self.inner.eventfd.write(num_added_items as u64)?;
+        if let Err(e) = self.inner.eventfd.write(num_added_items as u64) {
+            data_lock.truncate(old_len);
+            return Err(e);
+        }
         Ok(())
     }
 }
 
-#[derive(Clone)]
 pub struct PollableChannelReciever<T: Send> {
     inner: Arc<Inner<T>>,
+}
+
+impl<T: Send> Clone for PollableChannelReciever<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl<T: Send> PollableChannelReciever<T> {
@@ -92,5 +112,37 @@ impl<T: Send> AsFd for PollableChannelReciever<T> {
         // SAFETY: The lifetime of the fd is the same as the lifetime of self.inner.eventfd which
         //         is the same as the lifetime of self.
         unsafe { BorrowedFd::borrow_raw(self.inner.eventfd.as_raw_fd()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NonClone(usize);
+
+    #[test]
+    fn clone_sender_without_t_clone() {
+        let (tx, rx) = pollable_channel::<NonClone>().unwrap();
+        let tx2 = tx.clone();
+        tx.send(NonClone(1)).unwrap();
+        tx2.send(NonClone(2)).unwrap();
+        assert_eq!(rx.try_recv().unwrap().unwrap().0, 1);
+        assert_eq!(rx.try_recv().unwrap().unwrap().0, 2);
+        assert!(rx.try_recv().unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn send_pops_message_on_eventfd_write_error() {
+        let (tx, rx) = pollable_channel::<NonClone>().unwrap();
+        // Saturate the eventfd counter to u64::MAX - 1 so a non-blocking write(1) fails with EAGAIN.
+        tx.inner.eventfd.write(u64::MAX - 1).unwrap();
+        let err = tx.send(NonClone(42)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        assert!(
+            rx.is_empty(),
+            "failed eventfd write must pop the queued item"
+        );
     }
 }

@@ -19,6 +19,8 @@ macro_rules! export_bitflags {
 #[cfg(not(feature = "ffi"))]
 pub(crate) use export_bitflags;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+pub use crate::vmm::suspend::{SuspendError, SuspendReport};
 #[cfg(all(target_os = "linux", not(feature = "tee")))]
 pub use device_builders::BalloonControl;
 #[cfg(not(feature = "tee"))]
@@ -76,6 +78,8 @@ pub use error::{
 #[cfg(feature = "ffi")]
 pub use logging::{LogLevel, LogOptions, LogStyle, init_log};
 pub use payload::{KernelFormat, Payload};
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+pub use vmm_builder::{Outcome, SuspendTicket, WakeTicket};
 pub use vmm_builder::{Vmm, VmmBuilder, VmmHandle, check_nested_virt};
 
 #[cfg(any(feature = "gpu", feature = "vhost-user", feature = "ffi"))]

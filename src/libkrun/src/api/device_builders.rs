@@ -89,6 +89,10 @@ pub struct DeviceRequirements {
     pub process_shareable_memory: bool,
     /// Supplies the guest RTC, suppressing any legacy or implicit RTC.
     pub replaces_legacy_rtc: bool,
+    /// Whether this device is audited and supported for suspend-in-place
+    /// (`VmmBuilder::suspendable(true)`). Defaults to `false` (fail-closed).
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    pub(crate) suspend_compatible: bool,
     /// Whether this device replaces ranges of guest RAM with fresh memory to give it back to
     /// the host. On macOS, that only frees the memory if RAM is mapped in blocks, which the
     /// VMM then does.
@@ -1435,6 +1439,15 @@ impl sealed::Device for ConsoleDevice<'_> {}
 #[cfg_attr(feature = "ffi", ffier::export)]
 impl<'vmm> AttachDevice<'vmm> for ConsoleDevice<'vmm> {
     #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            suspend_compatible: true,
+            ..Default::default()
+        }
+    }
+
+    #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(
         self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
@@ -1552,6 +1565,8 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn requirements(&self) -> DeviceRequirements {
         DeviceRequirements {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            suspend_compatible: true,
             #[cfg(target_os = "macos")]
             replaces_guest_ram: self.inner.lock().unwrap().free_page_reporting_mode()
                 == FreePageReportingMode::Replace,
@@ -1619,6 +1634,7 @@ mod pmem {
         fn requirements(&self) -> DeviceRequirements {
             DeviceRequirements {
                 pmem: Some(self.mapping.clone()),
+                suspend_compatible: true,
                 ..Default::default()
             }
         }
@@ -1677,6 +1693,15 @@ impl sealed::Device for RngDevice {}
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "not(feature = \"tee\")"))]
 #[cfg_attr(not(feature = "ffi"), cfg(not(feature = "tee")))]
 impl<'vmm> AttachDevice<'vmm> for RngDevice {
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            suspend_compatible: true,
+            ..Default::default()
+        }
+    }
+
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(
         self: Box<Self>,
@@ -1829,6 +1854,15 @@ impl sealed::Device for VsockDevice {}
 #[cfg_attr(feature = "ffi", ffier::export)]
 impl<'vmm> AttachDevice<'vmm> for VsockDevice {
     #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            suspend_compatible: self.tsi_flags.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(
         self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
@@ -1950,6 +1984,15 @@ impl sealed::Device for BlockDevice {}
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "feature = \"blk\""))]
 #[cfg_attr(not(feature = "ffi"), cfg(feature = "blk"))]
 impl<'vmm> AttachDevice<'vmm> for BlockDevice {
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+            suspend_compatible: true,
+            ..Default::default()
+        }
+    }
+
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(
         self: Box<Self>,
