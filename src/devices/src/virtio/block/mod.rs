@@ -3,11 +3,15 @@
 
 #[cfg(feature = "blk")]
 pub mod device;
+#[cfg(all(feature = "blk", unix))]
+mod resize;
 #[cfg(feature = "blk")]
 mod worker;
 
 #[cfg(feature = "blk")]
 pub use self::device::{Block, CacheType};
+#[cfg(all(feature = "blk", unix))]
+pub use self::resize::BlockResizer;
 
 use vm_memory::GuestMemoryError;
 

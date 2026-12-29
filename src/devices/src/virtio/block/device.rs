@@ -39,6 +39,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
 
+#[cfg(unix)]
+use super::resize::BlockResizer;
 use super::worker::BlockWorker;
 use super::{
     super::{ActivateResult, DeviceQueue, DeviceState, QueueConfig, TYPE_BLOCK, VirtioDevice},
@@ -79,17 +81,20 @@ impl CacheType {
     }
 }
 
+/// The open image. Every request takes this lock for as long as it uses the image.
+pub(super) type DiskImage = Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>;
+
 /// Helper object for setting up all `Block` fields derived from its backing file.
 pub(crate) struct DiskProperties {
     cache_type: CacheType,
-    pub(crate) file: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
+    pub(crate) file: DiskImage,
     nsectors: u64,
     image_id: Vec<u8>,
 }
 
 impl DiskProperties {
     pub fn new(
-        disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
+        disk_image: DiskImage,
         disk_image_id: Vec<u8>,
         cache_type: CacheType,
     ) -> io::Result<Self> {
@@ -247,8 +252,10 @@ pub struct Block {
     // Host file and properties.
     disk: Option<DiskProperties>,
     cache_type: CacheType,
-    disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
+    disk_image: DiskImage,
     disk_image_id: Vec<u8>,
+    #[cfg(unix)]
+    resizer: Option<Arc<BlockResizer>>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
     parallel_reads: bool,
@@ -270,7 +277,8 @@ pub struct Block {
 impl Block {
     /// Create a new virtio block device that operates on the given file.
     ///
-    /// The given file must be seekable and sizable.
+    /// The given file must be seekable and sizable. `resizable` keeps what
+    /// [`Block::resizer`] needs; only a writable raw image can grow.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: String,
@@ -283,6 +291,7 @@ impl Block {
         sync_mode: SyncMode,
         parallel_reads: bool,
         read_pool_size: Option<NonZeroUsize>,
+        #[cfg(unix)] resizable: bool,
     ) -> io::Result<Block> {
         let disk_image = OpenOptions::new()
             .read(true)
@@ -298,6 +307,17 @@ impl Block {
 
         #[cfg(target_os = "macos")]
         let file_opts = file_opts.relaxed_sync(sync_mode == SyncMode::Relaxed);
+        #[cfg(unix)]
+        let growable = resizable && !is_disk_read_only && disk_image_format == DiskFormat::Raw;
+        #[cfg(unix)]
+        let (file, handle) = if growable {
+            let handle = BlockResizer::open(&file_opts)?;
+            let file = ImagoFile::from_open_file(handle.try_clone()?, file_opts.clone())?;
+            (file, Some(handle))
+        } else {
+            (ImagoFile::open(file_opts.clone())?, None)
+        };
+        #[cfg(not(unix))]
         let file = ImagoFile::open(file_opts)?;
         let discard_alignment = file.discard_align();
 
@@ -326,6 +346,9 @@ impl Block {
         };
 
         let disk_image = Arc::new(RwLock::new(disk_image));
+        #[cfg(unix)]
+        let resizer =
+            handle.map(|handle| Arc::new(BlockResizer::new(disk_image.clone(), handle, file_opts)));
 
         let disk_properties =
             DiskProperties::new(disk_image.clone(), disk_image_id.clone(), cache_type)?;
@@ -366,6 +389,8 @@ impl Block {
             cache_type,
             disk_image,
             disk_image_id,
+            #[cfg(unix)]
+            resizer,
             avail_features,
             acked_features: 0u64,
             device_state: DeviceState::Inactive,
@@ -384,6 +409,25 @@ impl Block {
     /// Provides the PARTUUID of this block device.
     pub fn partuuid(&self) -> Option<&String> {
         self.partuuid.as_ref()
+    }
+
+    /// What grows this device, if it was created resizable and its image can grow.
+    #[cfg(unix)]
+    pub fn resizer(&self) -> Option<Arc<BlockResizer>> {
+        self.resizer.clone()
+    }
+
+    /// Shows the driver a new size: the capacity, then the generation and the interrupt.
+    /// The caller holds the device lock throughout, so no read sees half of it.
+    #[cfg(unix)]
+    pub(super) fn announce_size(&mut self, bytes: u64) -> io::Result<()> {
+        self.config.capacity = bytes >> SECTOR_SHIFT;
+        match &self.device_state {
+            DeviceState::Activated(_, interrupt) => interrupt
+                .try_signal_config_change()
+                .map_err(|e| io::Error::other(format!("signal the new size: {e:?}"))),
+            DeviceState::Inactive => Err(io::ErrorKind::NotConnected.into()),
+        }
     }
 
     /// Specifies if this block device is read only.
