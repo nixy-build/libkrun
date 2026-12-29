@@ -6,7 +6,7 @@
 // found in the THIRD-PARTY file.
 
 use std::io;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{ActivateResult, Queue, device_status};
@@ -71,19 +71,37 @@ pub(crate) trait InterruptHandler: Send + Sync {
 }
 
 #[derive(Clone)]
-pub struct InterruptTransport(Arc<dyn InterruptHandler>);
+pub struct InterruptTransport {
+    handler: Arc<dyn InterruptHandler>,
+    config_generation: Arc<AtomicU32>,
+}
 
 impl InterruptTransport {
     pub(crate) fn from_handler(handler: Arc<dyn InterruptHandler>) -> Self {
-        Self(handler)
+        Self {
+            handler,
+            config_generation: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    /// The counter behind the transport's configuration generation register.
+    pub(crate) fn config_generation(&self) -> Arc<AtomicU32> {
+        self.config_generation.clone()
     }
 
     pub fn try_signal_used_queue(&self) -> Result<(), crate::Error> {
-        self.0.try_signal(InterruptType::UsedQueue)
+        self.handler.try_signal(InterruptType::UsedQueue)
     }
 
+    /// Raises the configuration generation, then the configuration interrupt.
+    ///
+    /// A driver reads a field wider than one access in parts and repeats that when the
+    /// generation changed meanwhile. So that it never accepts a mix of old and new parts,
+    /// change the field and call this under one hold of the device lock, which the
+    /// transports take for every configuration read.
     pub fn try_signal_config_change(&self) -> Result<(), crate::Error> {
-        self.0.try_signal(InterruptType::ConfigChange)
+        self.config_generation.fetch_add(1, Ordering::SeqCst);
+        self.handler.try_signal(InterruptType::ConfigChange)
     }
 
     pub fn signal_used_queue(&self) {
@@ -105,7 +123,7 @@ pub(crate) struct VirtioTransportState {
     pub(crate) acked_features_select: u32,
     pub(crate) queue_select: u32,
     pub(crate) device_status: u32,
-    pub(crate) config_generation: u32,
+    pub(crate) config_generation: Arc<AtomicU32>,
     mem: GuestMemoryMmap,
     pub(crate) queues: Option<Vec<Queue>>,
     queue_evts: Vec<Arc<EventFd>>,
@@ -132,7 +150,7 @@ impl VirtioTransportState {
             acked_features_select: 0,
             queue_select: 0,
             device_status: device_status::INIT,
-            config_generation: 0,
+            config_generation: Arc::new(AtomicU32::new(0)),
             mem,
             queues: Some(queues),
             queue_evts,

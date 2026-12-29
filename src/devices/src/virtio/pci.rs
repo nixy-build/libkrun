@@ -739,6 +739,7 @@ impl VirtioPciTransport {
             format!("{}[{device_name}]", module_path!()),
         );
         let device_interrupt = InterruptTransport::from_handler(Arc::new(interrupt.clone()));
+        state.config_generation = device_interrupt.config_generation();
         let (config, capabilities, pci_cfg_cap_offset, msix_cap_offset) =
             Self::build_config(device_type, device_config_len, interrupt_line, has_msix);
 
@@ -1108,7 +1109,8 @@ impl VirtioPciTransport {
                 data.copy_from_slice(&[self.state.device_status as u8]);
             }
             (common_cfg::CONFIG_GENERATION, BYTE_SIZE) => {
-                data.copy_from_slice(&[self.state.config_generation as u8]);
+                let generation = self.state.config_generation.load(Ordering::SeqCst);
+                data.copy_from_slice(&[generation as u8]);
             }
             (common_cfg::QUEUE_SELECT, WORD_SIZE) => {
                 data.copy_from_slice(&(queue_select as u16).to_le_bytes());
@@ -2531,6 +2533,10 @@ mod tests {
         assert!(!intx_line.0.load(Ordering::SeqCst));
         read_bar(&mut transport, bar_base + ISR_CFG_OFFSET, &mut isr);
         assert_eq!(isr, [VIRTIO_ISR_CONFIG]);
+        let mut generation = [0; BYTE_SIZE];
+        let register = bar_base + COMMON_CFG_OFFSET + common_cfg::CONFIG_GENERATION;
+        read_bar(&mut transport, register, &mut generation);
+        assert_eq!(generation, [1]);
     }
 
     #[test]
