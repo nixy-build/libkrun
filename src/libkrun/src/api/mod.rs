@@ -25,6 +25,8 @@ pub use crate::vmm::suspend::{SuspendError, SuspendReport};
 pub use device_builders::BalloonControl;
 #[cfg(not(feature = "tee"))]
 pub use device_builders::BalloonDevice;
+#[cfg(all(unix, feature = "blk"))]
+pub use device_builders::BlockControl;
 #[cfg(feature = "blk")]
 pub use device_builders::BlockDevice;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]

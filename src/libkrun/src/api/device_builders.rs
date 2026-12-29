@@ -18,6 +18,8 @@ use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
+#[cfg(all(unix, feature = "blk"))]
+use std::sync::{OnceLock, Weak};
 
 use crate::vmm::Vmm;
 #[cfg(all(
@@ -1905,6 +1907,56 @@ impl<'vmm> AttachDevice<'vmm> for VsockDevice {
     }
 }
 
+/// Host control handle for a resizable [`BlockDevice`].
+///
+/// Clones control the same device and may be used from any thread. The handle does not keep the
+/// device or its image open.
+#[cfg(all(unix, feature = "blk"))]
+#[derive(Clone)]
+pub struct BlockControl {
+    /// Set when the device is attached.
+    inner: Arc<OnceLock<Weak<Mutex<devices::virtio::Block>>>>,
+}
+
+#[cfg(all(unix, feature = "blk"))]
+impl BlockControl {
+    /// Makes the running device as large as its image file, which the caller has extended to
+    /// exactly `expected_bytes`, tells the guest, and returns the size.
+    ///
+    /// For the size the device already has it only tells the guest again.
+    ///
+    /// # Blocking
+    ///
+    /// This is a synchronous call that waits for the device's requests in flight, a flush
+    /// included, and holds up new ones until the image is swapped. Give it a thread of its own
+    /// and never call it from one that must stay responsive. Concurrent calls run one after
+    /// another. The guest's configuration reads are not held up.
+    ///
+    /// # Errors
+    ///
+    /// - [`std::io::ErrorKind::InvalidInput`]: a smaller size, one that is not a multiple of
+    ///   512, or a file of another length. Nothing has changed.
+    /// - [`std::io::ErrorKind::Unsupported`]: a read-only or non-raw image. Nothing has changed.
+    /// - [`std::io::ErrorKind::NotConnected`]: no driver uses the device. Nothing has changed,
+    ///   unless the driver reset the device during the call.
+    ///
+    /// After a reset during the call or a failed interrupt the device already has the new size.
+    /// Repeating the call with the same size is always safe and tells the guest.
+    pub fn grow(&self, expected_bytes: u64) -> std::io::Result<u64> {
+        let device = self
+            .inner
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(std::io::ErrorKind::NotConnected)?;
+        let resizer = device
+            .lock()
+            .unwrap()
+            .resizer()
+            .ok_or(std::io::ErrorKind::Unsupported)?;
+        resizer.grow(&device, expected_bytes)
+    }
+}
+
 /// A virtio block device backed by a disk image.
 #[cfg(feature = "blk")]
 pub struct BlockDevice {
@@ -1916,6 +1968,8 @@ pub struct BlockDevice {
     sync_mode: SyncMode,
     parallel_reads: bool,
     read_pool_size: Option<NonZeroUsize>,
+    #[cfg(unix)]
+    control: Option<BlockControl>,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "feature = \"blk\""))]
@@ -1939,7 +1993,22 @@ impl BlockDevice {
             sync_mode: SyncMode::default(),
             parallel_reads: false,
             read_pool_size: None,
+            #[cfg(unix)]
+            control: None,
         })
+    }
+
+    /// Enable growing the running device and return a control handle.
+    ///
+    /// Call before adding this device to a [`DeviceManager`]. Only a writable raw image can grow.
+    #[cfg(unix)]
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn enable_resize(&mut self) -> BlockControl {
+        self.control
+            .get_or_insert_with(|| BlockControl {
+                inner: Arc::new(OnceLock::new()),
+            })
+            .clone()
     }
 
     /// Set whether the block device is read-only.
@@ -2011,10 +2080,16 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.sync_mode,
             self.parallel_reads,
             self.read_pool_size,
+            #[cfg(unix)]
+            self.control.is_some(),
         )
         .map_err(os_error("create the block device"))?;
 
         let inner = Arc::new(Mutex::new(block));
+        #[cfg(unix)]
+        if let Some(control) = self.control {
+            let _ = control.inner.set(Arc::downgrade(&inner));
+        }
         ctx.register(inner)
     }
 }
@@ -2862,6 +2937,41 @@ mod tests {
 
         balloon.set_free_page_reporting_mode(FreePageReportingMode::Default);
         assert!(!balloon.requirements().replaces_guest_ram);
+    }
+
+    #[cfg(all(unix, feature = "blk"))]
+    #[test]
+    fn block_control_is_send_sync_clone_and_needs_an_attached_device() {
+        fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
+        assert_send_sync_clone::<BlockControl>();
+
+        let mut block = BlockDevice::new("vol", Path::new("/none"), DiskFormat::Raw).unwrap();
+        let control = block.enable_resize();
+        assert!(Arc::ptr_eq(&control.inner, &block.enable_resize().inner));
+        let grow = || control.grow(512).unwrap_err().kind();
+        assert_eq!(grow(), std::io::ErrorKind::NotConnected);
+
+        let image = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let read_only = devices::virtio::Block::new(
+            "vol".into(),
+            None,
+            devices::virtio::CacheType::Writeback,
+            image.into(),
+            DiskFormat::Raw,
+            true,
+            false,
+            SyncMode::Full,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        let device = Arc::new(Mutex::new(read_only));
+        control.inner.set(Arc::downgrade(&device)).unwrap();
+        assert_eq!(grow(), std::io::ErrorKind::Unsupported);
+        // The control does not keep a removed device alive.
+        drop(device);
+        assert_eq!(grow(), std::io::ErrorKind::NotConnected);
     }
 
     #[cfg(all(target_os = "linux", not(feature = "tee")))]
