@@ -7,6 +7,7 @@
 
 use std::fmt::{Display, Formatter};
 use std::io;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::device::{InterruptHandler, InterruptType, VirtioTransportState};
@@ -187,10 +188,11 @@ impl MmioTransport {
             .device_name()
             .to_string();
         let debug_log_target = format!("{}[{device_name}]", module_path!());
-        let state = VirtioTransportState::new(mem, device)
+        let mut state = VirtioTransportState::new(mem, device)
             .map_err(CreateMmioTransportError::CreateInterruptEventFd)?;
         let interrupt = MmioInterrupt::new(intc, debug_log_target)?;
         let device_interrupt = interrupt.device_interrupt();
+        state.config_generation = device_interrupt.config_generation();
 
         Ok(MmioTransport {
             state,
@@ -297,7 +299,7 @@ impl BusDevice for MmioTransport {
                         .with_queue(self.state.queue_select, 0, |q| q.ready as u32),
                     0x60 => self.interrupt.status() as u32,
                     0x70 => self.state.device_status,
-                    0xfc => self.state.config_generation,
+                    0xfc => self.state.config_generation.load(Ordering::SeqCst),
                     0xb0..=0xbc => {
                         // For no SHM region or invalid region the kernel looks for length of -1
                         let (shm_base, shm_len) = if self.shm_region_select > 1 {
@@ -577,7 +579,7 @@ pub(crate) mod tests {
     #[test]
     fn interrupt_transport_forwards_notifications_to_mmio() {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
-        let transport = MmioTransport::new(
+        let mut transport = MmioTransport::new(
             mem,
             DummyIrqChip::new().into(),
             Arc::new(Mutex::new(DummyDevice::new())),
@@ -595,6 +597,13 @@ pub(crate) mod tests {
             transport.interrupt.status(),
             (VIRTIO_MMIO_INT_VRING | VIRTIO_MMIO_INT_CONFIG) as usize
         );
+        // Only the configuration change raised the generation.
+        let mut generation = [0; 4];
+        transport.read(0, 0xfc, &mut generation);
+        assert_eq!(read_le_u32(&generation), 1);
+        transport.state.reset();
+        transport.read(0, 0xfc, &mut generation);
+        assert_eq!(read_le_u32(&generation), 1);
     }
 
     #[test]
@@ -659,7 +668,7 @@ pub(crate) mod tests {
         d.read(0, 0x70, &mut buf[..]);
         assert_eq!(read_le_u32(&buf[..]), 0);
 
-        d.state.config_generation = 5;
+        d.state.config_generation.store(5, Ordering::SeqCst);
         d.read(0, 0xfc, &mut buf[..]);
         assert_eq!(read_le_u32(&buf[..]), 5);
 
@@ -817,13 +826,13 @@ pub(crate) mod tests {
 
         // Write to an invalid address in generic register range.
         write_le_u32(&mut buf[..], 0xf);
-        d.state.config_generation = 0;
+        d.state.config_generation.store(0, Ordering::SeqCst);
         d.write(0, 0xfb, &buf[..]);
-        assert_eq!(d.state.config_generation, 0);
+        assert_eq!(d.state.config_generation.load(Ordering::SeqCst), 0);
 
         // Write to an invalid length in generic register range.
         d.write(0, 0xfc, &buf[..2]);
-        assert_eq!(d.state.config_generation, 0);
+        assert_eq!(d.state.config_generation.load(Ordering::SeqCst), 0);
 
         // Here we test writes/read into/from the device specific configuration space.
         let buf1 = vec![1; 0xeff];
