@@ -5,7 +5,10 @@ use std::io::IsTerminal;
 use std::marker::PhantomData;
 #[cfg(feature = "blk")]
 use std::num::NonZeroUsize;
-#[cfg(all(any(feature = "net", feature = "gpu"), not(target_os = "windows")))]
+#[cfg(any(
+    all(any(feature = "net", feature = "gpu"), not(target_os = "windows")),
+    all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro")))
+))]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
@@ -951,6 +954,65 @@ impl<'vmm> AttachDevice<'vmm> for FsDevice<'vmm> {
             }
         }
 
+        ctx.register(self.inner)
+    }
+}
+
+/// A virtio-fs device whose requests are served by another process, made with
+/// [`FsDevice::forwarded`].
+///
+/// It has no host path, overlay, DAX window or permission settings. What the guest sees and may do
+/// is decided by the process at the other end of the socket.
+#[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+pub struct ForwardedFsDevice {
+    inner: Arc<Mutex<devices::virtio::ForwardedFs>>,
+}
+
+#[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+impl FsDevice<'_> {
+    /// Create a virtiofs device that forwards every request over `socket` instead of serving a
+    /// host directory. Only available in the Rust API on Linux.
+    ///
+    /// `socket` must be a connected `AF_UNIX`, `SOCK_SEQPACKET` socket with an `SO_SNDBUF` of at
+    /// least 212992 bytes. The caller sets that beforehand: the device changes no option, so that
+    /// it works in a process that may not. The device owns the socket and closes it when the peer
+    /// is lost or breaks the protocol. The guest then gets `EIO` for every request.
+    ///
+    /// Every packet in either direction carries `generation` and exactly one FUSE message. The peer
+    /// answers each request except `FORGET` and `BATCH_FORGET`, in any order.
+    ///
+    /// Returns `ConfigurationError::InvalidArg` for any other socket or an invalid `tag`.
+    pub fn forwarded(
+        tag: &str,
+        socket: OwnedFd,
+        generation: u64,
+    ) -> Result<ForwardedFsDevice, ConfigurationError> {
+        let fs = devices::virtio::ForwardedFs::new(tag, socket, generation).map_err(|e| {
+            ConfigurationError::invalid_arg("forwarded", format!("cannot forward virtio-fs: {e}"))
+        })?;
+        Ok(ForwardedFsDevice {
+            inner: Arc::new(Mutex::new(fs)),
+        })
+    }
+}
+
+#[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+impl sealed::Device for ForwardedFsDevice {}
+
+#[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
+impl<'vmm> AttachDevice<'vmm> for ForwardedFsDevice {
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            #[cfg(target_arch = "x86_64")]
+            suspend_compatible: true,
+            ..Default::default()
+        }
+    }
+
+    fn attach(
+        self: Box<Self>,
+        ctx: &mut AttachContext<'_, 'vmm>,
+    ) -> Result<(), ConfigurationError> {
         ctx.register(self.inner)
     }
 }
@@ -3083,6 +3145,60 @@ mod gpu_cross_domain_tests {
         ));
     }
 }
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+mod forwarded_fs_tests {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+
+    use super::{AttachDevice, FsDevice};
+    use crate::api::error::ConfigurationError;
+
+    static SEND_BUFFER: libc::c_int = 212_992;
+
+    #[test]
+    fn needs_no_directory_and_no_shared_memory() {
+        let mut fds = [0; 2];
+        // SAFETY: both descriptors are new and get exactly one owner. The option value is valid for
+        // reads of its size.
+        let (socket, _peer) = unsafe {
+            let kind = libc::SOCK_SEQPACKET;
+            assert_eq!(
+                libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()),
+                0
+            );
+            let result = libc::setsockopt(
+                fds[0],
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const SEND_BUFFER).cast(),
+                size_of_val(&SEND_BUFFER) as libc::socklen_t,
+            );
+            assert_eq!(result, 0);
+            (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+        };
+        let device = FsDevice::forwarded("live", socket, 1).unwrap();
+        let requirements = device.requirements();
+        assert!(requirements.shm_size.is_none());
+        assert!(!requirements.process_shareable_memory);
+        #[cfg(target_arch = "x86_64")]
+        assert!(requirements.suspend_compatible);
+    }
+
+    #[test]
+    fn refuses_a_stream_socket() {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        assert!(matches!(
+            FsDevice::forwarded("live", socket.into(), 1),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+    }
+}
+
 #[cfg(all(test, feature = "net", unix))]
 mod net_flags_tests {
     use super::{NetDevice, NetFlags};
