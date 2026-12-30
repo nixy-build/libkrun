@@ -1,6 +1,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::thread::JoinHandleExt;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,7 +9,9 @@ use std::time::{Duration, Instant};
 use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
 
 use super::super::fuse::{BatchForgetIn, ForgetIn, ForgetOne, InHeader, Opcode, OutHeader};
-use super::channel::{ADMISSION_THRESHOLD, Channel, MIN_SEND_BUFFER, REPLY_SLOTS, Sent, Target};
+use super::channel::{
+    ADMISSION_THRESHOLD, Channel, MIN_SEND_BUFFER, REPLY_SLOTS, Sent, Target, socket_option,
+};
 use super::wire::{
     HEADER_LEN, Header, MAX_MESSAGE, MAX_PACKET, OUT_HEADER_LEN, Request, parse_request,
     valid_reply,
@@ -57,11 +60,40 @@ fn set_option<T>(socket: &OwnedFd, option: libc::c_int, value: T) {
 }
 
 fn connected() -> (OwnedFd, Peer) {
+    connected_with(MIN_SEND_BUFFER)
+}
+
+/// The kernel doubles `send_buffer` and reports that.
+fn connected_with(send_buffer: libc::c_int) -> (OwnedFd, Peer) {
     let (ours, theirs) = socketpair(libc::SOCK_SEQPACKET);
     for socket in [&ours, &theirs] {
-        set_option(socket, libc::SO_SNDBUF, MIN_SEND_BUFFER);
+        set_option(socket, libc::SO_SNDBUF, send_buffer);
+        assert_eq!(
+            socket_option(socket, libc::SO_SNDBUF).unwrap(),
+            2 * send_buffer
+        );
     }
     (ours, Peer(theirs))
+}
+
+/// Makes `sendto` fail with `errno` until that is 0 again.
+#[derive(Default)]
+pub(super) struct SendFault {
+    errno: AtomicI32,
+    count: AtomicU32,
+}
+
+impl SendFault {
+    pub fn strikes(&self) -> bool {
+        let errno = self.errno.load(Ordering::SeqCst);
+        if errno == 0 {
+            return false;
+        }
+        self.count.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: the pointer is valid for this thread.
+        unsafe { *libc::__errno_location() = errno };
+        true
+    }
 }
 
 /// The process at the other end, as the test directs it.
@@ -258,6 +290,10 @@ impl Guest {
     }
 
     fn start(&mut self) {
+        self.start_with([HIPRIO, REQUESTS].map(Self::used), [1; 2]);
+    }
+
+    fn start_with(&mut self, used_rings: [u64; 2], ready: [u32; 2]) {
         self.published = [0; 2];
         let mut status = device_status::ACKNOWLEDGE;
         self.write_register(0x70, status);
@@ -276,12 +312,12 @@ impl Guest {
             for (register, address) in [
                 (0x80, Self::table(queue)),
                 (0x90, Self::avail(queue)),
-                (0xa0, Self::used(queue)),
+                (0xa0, used_rings[queue]),
             ] {
                 self.write_register(register, address as u32);
-                self.write_register(register + 4, 0);
+                self.write_register(register + 4, (address >> 32) as u32);
             }
-            self.write_register(0x44, 1);
+            self.write_register(0x44, ready[queue]);
         }
         status |= device_status::DRIVER_OK;
         self.write_register(0x70, status);
@@ -341,7 +377,7 @@ impl Guest {
             .store(
                 index,
                 GuestAddress(Self::avail(queue) + 2),
-                std::sync::atomic::Ordering::Release,
+                Ordering::Release,
             )
             .unwrap();
     }
@@ -374,10 +410,7 @@ impl Guest {
 
     fn used_index(&self, queue: usize) -> u16 {
         self.mem
-            .load(
-                GuestAddress(Self::used(queue) + 2),
-                std::sync::atomic::Ordering::Acquire,
-            )
+            .load(GuestAddress(Self::used(queue) + 2), Ordering::Acquire)
             .unwrap()
     }
 
@@ -591,7 +624,8 @@ fn device_offers_two_queues_and_no_experimental_feature() {
 
 #[test]
 fn largest_packets_pass_in_both_directions() {
-    let (mut guest, peer) = Guest::new();
+    let (socket, peer) = connected_with(MIN_SEND_BUFFER / 2);
+    let mut guest = Guest::with(ForwardedFs::new("live", socket, GENERATION).unwrap());
     let payload: Vec<u8> = (0..MAX_MESSAGE - size_of::<InHeader>())
         .map(|i| (i % 251) as u8)
         .collect();
@@ -704,6 +738,58 @@ fn malformed_requests_never_reach_the_peer() {
     peer.answer(&packet, b"found");
     guest.wait_used(REQUESTS, used[REQUESTS] + 1);
     guest.assert_answered(&chain, &message(0, 99, b"found"));
+}
+
+#[test]
+fn invalid_queues_are_ignored_until_a_reset() {
+    let rings = [HIPRIO, REQUESTS].map(Guest::used);
+    let (mut guest, peer) = Guest::new();
+    for round in 0..2 {
+        for queue in [HIPRIO, REQUESTS] {
+            for (used_ring, ready) in [
+                (rings[queue] + 2, 1),
+                (RAM as u64, 1),
+                (1 << 40, 1),
+                (rings[queue], 0),
+            ] {
+                println!("queue {queue}, used ring {used_ring:#x}, ready {ready}");
+                let mut used_rings = rings;
+                used_rings[queue] = used_ring;
+                let mut readies = [1; 2];
+                readies[queue] = ready;
+                guest.reset();
+                guest.start_with(used_rings, readies);
+                guest.lookup(1);
+                guest.submit(HIPRIO, &forget(2), 0);
+                peer.assert_nothing_arrives();
+                assert_eq!([HIPRIO, REQUESTS].map(|q| guest.used_index(q)), [0; 2]);
+            }
+        }
+        guest.reset();
+        guest.start();
+        let chain = guest.lookup(3);
+        let packet = peer.receive();
+        assert_eq!(packet.header.request_id, round + 1);
+        peer.answer(&packet, b"found");
+        guest.wait_used(REQUESTS, 1);
+        guest.assert_answered(&chain, &message(0, 3, b"found"));
+    }
+}
+
+#[test]
+fn a_device_that_lost_its_channel_does_nothing() {
+    let (socket, peer) = connected();
+    let mut fs = ForwardedFs::new("live", socket, GENERATION).unwrap();
+    fs.channel = None;
+    let mut guest = Guest::with(fs);
+    for _ in 0..2 {
+        guest.lookup(1);
+        thread::sleep(QUIET);
+        assert_eq!(guest.used_index(REQUESTS), 0);
+        guest.reset();
+        guest.start();
+    }
+    peer.assert_closed();
 }
 
 #[test]
@@ -1013,6 +1099,52 @@ fn a_socket_full_of_forgets_drains_without_replies() {
     guest.wait_used(REQUESTS, 1);
     guest.assert_answered(&chain, &message(0, 5000, b"found"));
     assert_eq!(guest.used_index(HIPRIO), published);
+}
+
+#[test]
+fn packets_wait_while_the_host_has_no_memory() {
+    for errno in [libc::ENOBUFS, libc::ENOMEM] {
+        let (socket, peer) = connected();
+        let fs = ForwardedFs::new("live", socket, GENERATION).unwrap();
+        let fault = Arc::clone(&fs.channel.as_ref().unwrap().send_fault);
+        let mut guest = Guest::with(fs);
+        let earlier = guest.lookup(1);
+        let packet = peer.receive();
+
+        fault.errno.store(errno, Ordering::SeqCst);
+        let start = Instant::now();
+        let refused = guest.lookup(2);
+        guest.submit(HIPRIO, &forget(3), 0);
+        peer.answer(&packet, b"earlier");
+        guest.wait_used(REQUESTS, 1);
+        guest.assert_answered(&earlier, &message(0, 1, b"earlier"));
+        peer.assert_nothing_arrives();
+        guest.assert_worker_sleeps();
+        assert_eq!(guest.used_index(HIPRIO), 0);
+        let attempts = u128::from(fault.count.load(Ordering::SeqCst));
+        let most = start.elapsed().as_millis() / 10 + 10;
+        assert!((2..=most).contains(&attempts), "{attempts} attempts");
+
+        // Nothing but time tells the worker that there is memory again.
+        fault.errno.store(0, Ordering::SeqCst);
+        let mut packets = [peer.receive(), peer.receive()];
+        assert_eq!(packets.each_ref().map(|p| p.header.request_id), [2, 3]);
+        packets.sort_by_key(Packet::unique);
+        assert_eq!(packets.each_ref().map(Packet::unique), [2, 3]);
+        peer.answer(&packets[0], b"found");
+        guest.wait_used(REQUESTS, 2);
+        guest.wait_used(HIPRIO, 1);
+        guest.assert_answered(&refused, &message(0, 2, b"found"));
+        peer.assert_nothing_arrives();
+
+        fault.errno.store(errno, Ordering::SeqCst);
+        guest.lookup(4);
+        guest.reset();
+        fault.errno.store(0, Ordering::SeqCst);
+        guest.start();
+        guest.lookup(5);
+        assert_eq!(peer.receive().unique(), 5);
+    }
 }
 
 #[test]

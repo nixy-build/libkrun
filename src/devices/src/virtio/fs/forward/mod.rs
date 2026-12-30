@@ -128,33 +128,36 @@ impl VirtioDevice for ForwardedFs {
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
+        let stop = Arc::new(Stop {
+            requested: AtomicBool::new(false),
+            event: EventFd::new(EFD_NONBLOCK).map_err(ActivateError::EpollCtl)?,
+        });
+        // The transport panics on an error, and the guest chooses the queues. So a device that
+        // cannot serve them does nothing until the next reset.
         if !queues
             .iter()
             .all(|q| valid_queue(&q.queue, &mem, QUEUE_SIZE))
         {
             error!("virtio-fs: the driver set up an invalid queue");
-            return Err(ActivateError::BadActivate);
+        } else if let Some(channel) = self.channel.take() {
+            let queues = queues
+                .into_iter()
+                .map(|q| RequestQueue::new(q.queue, q.event))
+                .collect();
+            let worker = Worker::new(
+                queues,
+                interrupt.clone(),
+                mem.clone(),
+                channel,
+                Arc::clone(&stop),
+            );
+            self.running = Some(Running {
+                worker: worker.run(),
+                stop,
+            });
+        } else {
+            error!("virtio-fs: the channel was lost with an earlier worker");
         }
-        let stop = Arc::new(Stop {
-            requested: AtomicBool::new(false),
-            event: EventFd::new(EFD_NONBLOCK).map_err(ActivateError::EpollCtl)?,
-        });
-        let channel = self.channel.take().ok_or(ActivateError::BadActivate)?;
-        let queues = queues
-            .into_iter()
-            .map(|q| RequestQueue::new(q.queue, q.event))
-            .collect();
-        let worker = Worker::new(
-            queues,
-            interrupt.clone(),
-            mem.clone(),
-            channel,
-            Arc::clone(&stop),
-        );
-        self.running = Some(Running {
-            worker: worker.run(),
-            stop,
-        });
         self.device_state = DeviceState::Activated(mem, interrupt);
         Ok(())
     }

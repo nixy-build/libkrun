@@ -26,6 +26,9 @@ use crate::virtio::{DescriptorChain, InterruptTransport, Queue};
 /// Chains taken from one queue before the other queue, the replies and a stop get their turn.
 const BATCH: usize = 32;
 
+/// How long to wait before sending again when the host had no memory for a packet.
+const MEMORY_RETRY_MS: i32 = 10;
+
 const STOP: u64 = u64::MAX;
 const SOCKET: u64 = u64::MAX - 1;
 
@@ -64,6 +67,8 @@ pub(super) struct Worker {
     /// Whether epoll also reports when the socket takes packets again.
     watches_writable: bool,
     socket_full: bool,
+    /// The host had no memory for a packet since the worker last slept.
+    no_memory: bool,
     socket_readable: bool,
     outgoing: Box<[u8; MAX_PACKET]>,
     incoming: Box<[u8; MAX_PACKET]>,
@@ -116,6 +121,7 @@ impl Worker {
             epoll,
             watches_writable: false,
             socket_full: false,
+            no_memory: false,
             socket_readable: false,
             outgoing: Box::new([0; MAX_PACKET]),
             incoming: Box::new([0; MAX_PACKET]),
@@ -191,7 +197,9 @@ impl Worker {
         }
         // Forgets need no credit, so only the request queue can be held back before looking.
         if !self.channel.has_failed()
-            && (self.socket_full || (index == REQ_INDEX && !self.channel.has_credit()))
+            && (self.socket_full
+                || self.no_memory
+                || (index == REQ_INDEX && !self.channel.has_credit()))
         {
             self.queues[index].waiting = true;
             return Step::Idle;
@@ -239,6 +247,10 @@ impl Worker {
                         self.socket_full = true;
                         return self.put_back(index);
                     }
+                    Sent::NoMemory => {
+                        self.no_memory = true;
+                        return self.put_back(index);
+                    }
                     Sent::Failed => self.answer_unanswered(pass),
                     Sent::Accepted(_) => {}
                 }
@@ -260,6 +272,10 @@ impl Worker {
                 {
                     Sent::Full => {
                         self.socket_full = true;
+                        return self.put_back(index);
+                    }
+                    Sent::NoMemory => {
+                        self.no_memory = true;
                         return self.put_back(index);
                     }
                     Sent::Failed => {
@@ -368,7 +384,7 @@ impl Worker {
     }
 
     /// Returns whether the worker may sleep. A queue that waits is looked at again after the next
-    /// event of the socket, so a kick could not help it.
+    /// event of the socket or the retry time, so a kick could not help it.
     fn enable_kicks(&mut self) -> bool {
         let _pass = ram_gate::enter();
         let mut may_sleep = true;
@@ -395,14 +411,16 @@ impl Worker {
                 )
                 .unwrap();
         }
+        let timeout = if self.no_memory { MEMORY_RETRY_MS } else { -1 };
         let mut events: [EpollEvent; 4] = Default::default();
-        let ready = match self.epoll.wait(events.len(), -1, &mut events) {
+        let ready = match self.epoll.wait(events.len(), timeout, &mut events) {
             Ok(ready) => ready,
             Err(e) => {
                 debug!("virtio-fs: failed to wait for events: {e}");
                 return;
             }
         };
+        self.no_memory = false;
         for event in &events[..ready] {
             match event.data() {
                 STOP => {}

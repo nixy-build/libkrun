@@ -35,7 +35,10 @@ struct Pending {
 
 pub(super) enum Sent {
     Accepted(Header),
+    /// The socket takes the packet once the peer has read others.
     Full,
+    /// The host is short of memory. Nothing announces the end of that.
+    NoMemory,
     Failed,
 }
 
@@ -58,6 +61,8 @@ pub(super) struct Channel {
     last_id: u64,
     pending: Vec<Pending>,
     charged: usize,
+    #[cfg(test)]
+    pub send_fault: std::sync::Arc<super::tests::SendFault>,
 }
 
 impl Channel {
@@ -81,6 +86,8 @@ impl Channel {
             last_id: 0,
             pending: Vec::with_capacity(REPLY_SLOTS),
             charged: 0,
+            #[cfg(test)]
+            send_fault: Default::default(),
         })
     }
 
@@ -120,6 +127,10 @@ impl Channel {
         packet[..HEADER_LEN].copy_from_slice(&header.encode());
         // SAFETY: `packet` is valid for reads of its length.
         let sent = retry(|| unsafe {
+            #[cfg(test)]
+            if self.send_fault.strikes() {
+                return -1;
+            }
             libc::sendto(
                 socket,
                 packet.as_ptr().cast(),
@@ -136,6 +147,9 @@ impl Channel {
                 return Sent::Failed;
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Sent::Full,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOBUFS | libc::ENOMEM)) => {
+                return Sent::NoMemory;
+            }
             Err(e) => {
                 self.fail(&format!("cannot send: {e}"));
                 return Sent::Failed;
@@ -245,7 +259,7 @@ fn retry(mut call: impl FnMut() -> isize) -> io::Result<usize> {
     }
 }
 
-fn socket_option(socket: &OwnedFd, option: libc::c_int) -> io::Result<libc::c_int> {
+pub(super) fn socket_option(socket: &OwnedFd, option: libc::c_int) -> io::Result<libc::c_int> {
     let mut value: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `value` and `len` are valid for writes of the sizes they state.
