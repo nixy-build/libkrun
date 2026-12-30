@@ -9,6 +9,8 @@ mod augment_fs;
 mod device;
 #[allow(dead_code)]
 mod filesystem;
+#[cfg(target_os = "linux")]
+mod forward;
 pub mod fuse;
 mod inode_alloc;
 #[allow(dead_code)]
@@ -44,6 +46,8 @@ use super::descriptor_utils;
 pub use self::defs::uapi::VIRTIO_ID_FS as TYPE_FS;
 pub use self::device::Fs;
 pub use self::filesystem::ExportTable;
+#[cfg(target_os = "linux")]
+pub use self::forward::ForwardedFs;
 
 /// Guest file-data caching policy for a host-backed virtio-fs filesystem.
 #[cfg_attr(
