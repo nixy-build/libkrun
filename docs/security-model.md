@@ -27,6 +27,13 @@ When exposing a host directory to the guest through `FsDevice` (virtiofs):
 - **Filesystem Traversal**: Do not treat the virtio-fs export path as a sandbox for the VMM process. The passthrough implementation recommends a mount namespace and `pivot_root` when a specific directory must be confined. Export only the paths the guest needs.
 - **Resource Exhaustion**: A guest may exhaust host filesystem resources such as inode limits, file descriptor limits, and disk capacity. Storage quotas and resource limits should be enforced on the host.
 
+On Linux, `FsDevice::forwarded` moves the filesystem work out of the VMM process. The device copies each request into a packet on a Unix socket and the reply back into guest memory:
+
+- **Authority**: The VMM needs no access to the shared directory. The process at the other end enforces what the guest may do, so it is the one to confine. It gets no guest memory, guest address or descriptor.
+- **Trust**: Both the guest's requests and the peer's replies are validated. A reply that breaks the protocol or the loss of the peer closes the socket, and the guest gets `EIO` from then on.
+- **Limits**: At most 64 requests wait for a reply, and another one is admitted only while the unanswered packets add up to less than 192 KiB.
+- **Slow peers**: A peer that does not answer holds up the guest's file operations without a time limit, but neither the VMM nor a suspend.
+
 ### 2. virtio-vsock + TSI (Transparent Socket Impersonation)
 
 When TSI is enabled on `VsockDevice`:

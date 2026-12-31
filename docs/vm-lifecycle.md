@@ -82,6 +82,9 @@ Create an `MmioDeviceManager` with `MmioDeviceManager::new()` (C API: `krun_mmio
   alone, in `$LXMOD`, and leaves ownership dynamic. The shared directory must be on a
   volume that supports NTFS extended attributes; on a volume that does not, entries have
   no stored Linux owner, mode or xattrs.
+- **Forwarded filesystem** (Linux, Rust API only): `FsDevice::forwarded()` passes each request to
+  another process over a connected `SOCK_SEQPACKET` socket instead of serving a host directory.
+  It can be attached to a suspendable VM, unlike a device that serves a host directory.
 - **Network**:
   - **TSI (Transparent Socket Impersonation)**: Built into `VsockDevice` with `TsiFlags::HIJACK_INET` and port forwarding.
   - **Virtio-net**: `NetDevice` connected via Unix stream or datagram socket (e.g. to `passt` or `gvproxy`).

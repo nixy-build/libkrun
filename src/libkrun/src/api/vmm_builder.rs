@@ -811,7 +811,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
                 return Err(ConfigurationError::conflicting(
                     "suspendable",
                     "devices",
-                    "suspend-in-place only supports blk, pmem, vsock without TSI, console, rng, and balloon devices",
+                    "suspend-in-place only supports blk, pmem, vsock without TSI, console, rng, balloon, and forwarded virtio-fs devices",
                 ));
             }
         }

@@ -2258,7 +2258,7 @@ fn prepare_suspendable_vm(
     }
     if requirements.iter().any(|r| !r.suspend_compatible) {
         return Err(StartMicrovmError::SuspendConfig(
-            "suspendable VM only supports blk, pmem, vsock without TSI, console, rng, and balloon devices".into(),
+            "suspendable VM only supports blk, pmem, vsock without TSI, console, rng, balloon, and forwarded virtio-fs devices".into(),
         ));
     }
     crate::vmm::suspend::validate_ram_regions(guest_memory)
